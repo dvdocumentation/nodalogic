@@ -1,137 +1,84 @@
 # NodaLogic
 
-**A low-code platform for business applications with server logic, a web client and an autonomous Android runtime.**
+[English](README.md) · [Русский](README.ru.md) · [GPL-3.0](LICENSE)
 
-[Try the configurator](https://nmaker.pw/) · [Documentation](https://nodatxt.readthedocs.io/en/latest/) · [Examples](Samples/)
+**Custom business software. Common architecture.**
 
-NodaLogic builds applications around one unit: the **node**. A node combines persistent data, class methods, events, an interface and links to other nodes. Documents, products, warehouse bins and tasks use the same application model.
+NodaLogic is a free, self-hosted platform for building business applications in the AI era. It combines a structured application model, reusable computation engines, a web client and an offline-first Android runtime. AI agents can help build and operate applications through the platform's development and runtime tools.
 
-A solution is a portable `.nod` configuration: class descriptions, JSON-based layouts and handlers. The same configuration describes server and client behavior, with handlers assigned to the appropriate runtime. You can develop it manually, with an LLM or with the N-Reactor service, then inspect, modify and deploy the result on your own infrastructure.
+**Free platform. Your infrastructure. Your software.**
+
+[Quick Start](#quick-start) · [Try online](https://nmaker.pw/demo-products?lang=en) · [Documentation](https://nodatxt.readthedocs.io/en/latest/) · [Examples](Samples/) · [Community (Russian)](https://t.me/nodalogic_dev)
+
+## Quick Start
+
+1. Open [MCP Trade Demo (en)](https://nmaker.pw/demo-products?lang=en&product=b3d59d1c-ccca-4460-92d2-9801d13ede4a), sign in or create a free account, and install **MCP Trade Demo (en)**. Installation creates a personal instance and an editable copy in Designer.
+2. Open the web client. In the demo, go to **Service → Initial Data Setup** and choose **Create / restore demo data** in your new instance. Open an order and inspect its status, stock availability and reservations. The [Trade Demo walkthrough](https://nmaker.pw/articles/en/trade-demo/) covers document posting, reports and the Android setup.
+3. Open the same configuration in Designer to inspect the class definitions, forms and handlers, or export it as a `.nod` file.
+
+### Run locally with Docker
+
+[Download the self-hosted source package 1.0.60](https://nmaker.pw/public-assets/nodalogic-self-hosted-source-1.0.60.zip). Extract it and open a terminal in the directory with `compose.yaml`. Install Docker Engine 28+ with Compose on Linux, or Docker Desktop with Linux containers on Windows or macOS. Then run:
+
+~~~sh
+docker compose up -d --build --wait
+docker compose exec -T nodalogic cat /data/initial-password
+~~~
+
+Open [http://127.0.0.1:5000/](http://127.0.0.1:5000/) and sign in as `admin@nodalogic.local` with the generated password. Choose **Open Web client** for the preloaded Trade Demo or **Open Designer** to edit and export its configuration. The `data` volume persists across container restarts. Basic use requires no nmaker.pw account or LLM key. For port changes, storage, backup and upgrades, see the guide included in the archive. The [manual Python setup](docs/self-hosting.md) also remains available.
+
+## Rethinking business software in the AI era
+
+| Principle | What it means in NodaLogic |
+| --- | --- |
+| [Common architecture](#architecture) | Tailored applications share a structured model that developers and AI agents can inspect and maintain. |
+| [Reusable computation engines](#computation-mechanisms) | Application handlers define business rules. Dedicated mechanisms handle recurring calculations. |
+| [Generated products](#generated-products) | A shared production process uses requirements, domain methods and reference solutions to build software for a specific business. |
+| [AI across the application lifecycle](#ai-across-the-application-lifecycle) | AI can assist with design, implementation, daily operations, diagnosis and maintenance. |
+
+The foundation is an open-source server, web client and Designer that you can host on your own infrastructure.
+
+## Architecture
 
 ![One node model across the server, web, Android and AI tools](static_readme/overview/diagram_node.svg)
 
-## Where it fits
+A node combines state, links and class-defined behavior. A configuration describes classes, methods, events, JSON-based UI layouts and handlers. Designer imports and exports configurations as `.nod` files. Inspect the [first application](Samples/Quick%20start.nod) or [local and server nodes example](Samples/Working%20with%20nodes%20locally%20and%20in%20the%20cloud.nod) to see how those pieces fit together.
 
-Warehouse and inventory systems, manufacturing operations, transport and field service, barcode workflows, and mobile workplaces connected to 1C or another ERP. NodaLogic provides application mechanisms; each configuration defines the actual business rules.
+The server runs shared business logic, stores data and exposes APIs. Web workplaces use server-side business handlers. Android can execute local handlers against local data, including warehouse scans and document entry while offline. Rooms, Contracts and Messaging support different exchange patterns. Each configuration defines what to synchronize and which operations need the server. See the [synchronization guide (Russian)](https://nodalogic-txt-ru.readthedocs.io/ru/latest/sync.html).
 
-## Server, web and Android
+## Computation mechanisms
 
-| Runtime | How it works |
+| Mechanism | Role and public starting point |
 | --- | --- |
-| Server | Shared business logic, storage, API, background jobs and integrations. |
-| Web | Online workplaces, documents and reports; Python business handlers execute on the server. |
-| Android | Local data and local handlers, including offline operation; exchange with the server follows the configuration's workflow. |
+| Quant Ledger (QL) | Optional server ledger for balances, movements and accounting dimensions. Handlers define posting rules. See the [API](NodaLogicDesigner/quant_ledger/api.py) and [sample](Samples/quant_ledger_demo.nod). |
+| Reactive Dependencies | Formulas over application data and dependent values. The repository includes the [reactive runtime](NodaLogicDesigner/reactive.py) and [adapters](NodaLogicDesigner/reactive_adapters.py). |
+| CostGraph | Graph-based costing for tracing and allocating costs. Trade Demo demonstrates a simpler batch-costing model with QL. The public repository has no reproducible CostGraph example. |
+| Transactions | An alternative way to model operations and their resulting state directly in nodes. No standalone Transactions walkthrough is published here. |
+| Resource Specifications and Planning | A technology graph describes operations, resources and dependencies for planning. The public repository has no reproducible planning-engine example. |
 
-The Android client is an independent runtime. For example, a warehouse operator can download tasks and reference data, scan goods and fill documents locally, then upload the result when a connection is available. Online handlers remain available for operations that need the server or an external system.
+## Applications
 
-A client can use several configurations. Configurations can be transferred as files or loaded from a repository, including by QR code. After moving a solution, configure its server addresses and Room aliases for the new installation.
+- **Reference Generated WMS** models bin-based warehouse operations. Strategies turn incoming documents into tasks, Android terminals record work offline, and the resulting operations feed inventory and reporting. The [WMS demo page](https://nmaker.pw/demo-products?lang=en&product=c928cade-6a10-463a-8320-9245f9f48c4e) labels it **Runtime only**.
+- **Trade Demo** is an editable learning configuration for purchasing, sales, reservations, FIFO batch costing and mobile receiving and shipping. Start with its [walkthrough](https://nmaker.pw/articles/en/trade-demo/).
+- **ERP** is in development and explores how the mechanisms work together in a larger business system.
 
-![Trade Demo on Android: receiving tasks, a goods receipt and actual quantity entry](static_readme/overview/trade_receiving.png)
+## Generated products
 
-*The English Trade Demo mobile workspace: receiving tasks, document entry and actual quantities.*
+A generated product starts with the requirements of one business. N-Reactor uses domain methodology, reference configurations and reusable patterns to produce and check a candidate. The result is an editable `.nod` configuration. The [platform site](https://nmaker.pw/en/generated-products/) explains the process.
 
-## Platform capabilities
+## AI across the application lifecycle
 
-### Nodes, data and accounting
-
-- **Nodes and classes.** JSON-compatible state in `_data`, methods, events, references and hierarchies. An entity's data and behavior stay together.
-- **Indexes and search.** Exact lookup, composite keys, text search, and class-level filters. Trigram and semantic search are available for applicable server scenarios.
-- **Quant Ledger.** An optional server-side ledger for balances and movements: stock, money, reservations and other numeric resources. It provides atomic movements, accounting dimensions, reposting by operation ID and checks against negative balances. Business handlers define posting rules.
-- **Access control.** User roles and row-level access rules (RLS) for the application model.
-
-![An English Trade Demo customer order with posting state, reservations and product lines](static_readme/overview/trade_document.png)
-
-*Trade Demo: a posted customer order. The configuration defines how document state affects accounting and reservations.*
-
-### Interface and application logic
-
-- **Declarative layouts.** Shared layout principles for forms, lists, covers and dialogs; input fields, tables, cards, charts, HTML views and reports.
-- **Events and Python handlers.** React to field changes, buttons, scans, incoming messages and lifecycle events. Execute logic locally on Android, on the NodaLogic server or through an online handler in an external system.
-- **NodaScript.** A built-in language for expressions and UI event handlers in both web and Android. Use it for calculations and interaction close to the form, with Python for more involved business logic and integrations.
-- **Files and photos.** Attachments, editable images, galleries, caching and transfer queues. `Files` supports local storage, the NodaLogic file server and S3; the image synchronization mechanisms described in the October 2026 release use S3.
-- **Section forms and filters.** Replace a section's default list with a custom form and expose indexed fields as user filters. SVG icons and compact charts support dashboards and mobile workplaces.
-
-### Exchange and integration
-
-Choose an exchange mechanism for each task; they can be combined in one solution.
-
-| Mechanism | Typical use |
+| Tool | Role |
 | --- | --- |
-| Rooms | Deliver nodes and changes to connected groups of devices. |
-| Messaging | User and group conversations, node discussions, notifications and exchange between handlers. |
-| Contracts | Batch delivery and incremental updates of large node collections to clients. |
-| Upload queue | Queue outgoing data for delivery when a connection is available. |
-| HTTP API and online handlers | Integrate with 1C/ERP or execute a remote operation without copying all its data to a device. |
+| N-Reactor | Optional hosted service that generates a tailored configuration and checks it against requirements. |
+| MCP Pro | Development and support access for an agent working with configurations, handler sources and runtime context where MCP Pro is provided. |
+| nGenie | In-app assistant for working with application data, domain actions and reports. |
+| Runtime MCP | Connects external AI clients to a deployed configuration. The connection's permissions define the accessible data and operations. See the [MCP guide (Russian)](https://nodalogic-txt-ru.readthedocs.io/ru/latest/mcp.html). |
 
-### Camera and maps
+To build with your own agent, start with [LLM.txt](LLM.txt), the [platform documentation](https://nodatxt.readthedocs.io/en/latest/) and the smallest relevant [sample](Samples/). Give the agent an exported `.nod` configuration and a specific change to implement. Review the class and handler changes, then import the result into a development instance and exercise the affected workflow.
 
-**ActiveCV** connects barcode scanning, OCR and camera capture to application events. Recognition results can be checked against indexed nodes, with feedback displayed over the camera preview. Hardware barcode scanners can also feed application events on supported Android terminals.
+## License and resources
 
-**Android maps** use a common application API for markers, polylines and map events. OSM maps work offline from MBTiles, including vector tiles. Yandex Maps provides additional capabilities under the provider's key and license terms. Offline OSM displays routes supplied by the application; route calculation and geocoding need a separate service. Web maps can be integrated through HTML and a provider's web API.
+The code in this repository is distributed under [GPL-3.0](LICENSE). The Android app is distributed separately, including on [Google Play](https://play.google.com/store/apps/details?id=com.dv.noda) and [RuStore](https://www.rustore.ru/catalog/app/com.dv.noda). Hosted N-Reactor and external model services have separate terms.
 
-## AI during development and inside the application
-
-NodaLogic's repeated node structure, explicit events and compact layouts give an LLM a consistent target. Generated configurations remain editable. Ordinary application logic does not require an LLM; AI-powered functions need their configured model service.
-
-| Tool | Purpose |
-| --- | --- |
-| Designer and an LLM | Create and edit configurations. [LLM.txt](LLM.txt) supplies generation instructions and examples. |
-| nGenie | Work inside a running solution: find data, import documents, perform business actions and build reports using application descriptions, indexes and skills. |
-| Data-level MCP server | Connect an external AI client to a deployed configuration: inspect its model, find nodes and call published business operations, subject to connection permissions. Supports owner access or operation as a selected user with roles and RLS. |
-| N-Reactor | An optional commercial service on nmaker.pw that turns requirements into a configuration through specification, generation, technical and semantic checks, runtime tests and repair. |
-
-<img src="static_readme/overview/mcp_chatgpt.png" width="620" alt="ChatGPT uses the NodaLogic MCP connection to inspect Trade Demo and explain its business model">
-
-*An external AI client reads a deployed Trade Demo through MCP and explains its business model and available operations.*
-
-N-Reactor delivers an ordinary `.nod` file. Its hosted generation service is separate from the open-source server and configurator in this repository.
-
-![N-Reactor pipeline: requirements, specification, candidate, validation, repair and release](static_readme/overview/diagram_nreactor.svg)
-
-## Try a solution
-
-1. Open [nmaker.pw](https://nmaker.pw/) and sign in or create an account.
-2. Import a configuration from [Samples](Samples/), create your own in Designer, or choose a solution from the site's **Demo products** catalog.
-3. Open the web client. For mobile workflows, install NodaLogic from [Google Play](https://play.google.com/store/apps/details?id=com.dv.noda) or [RuStore](https://www.rustore.ru/catalog/app/com.dv.noda), then add the configuration through the client's repository or its QR code.
-4. Configure the exchange channels used by the example: adding a configuration and subscribing to its data are separate steps. Follow the [quick start](https://nodalogic-txt-ru.readthedocs.io/ru/latest/quick_start.html) and the selected example's instructions.
-
-The hosted **Trade Demo** demonstrates purchasing, sales, FIFO costing, reservations, procurement planning and offline mobile receiving/shipping. Its editable configuration is available through Demo products. The WMS demo illustrates bin-based warehouse operations, strategies and reporting. These are application examples, rather than automatic behavior of every configuration.
-
-## Examples in this repository
-
-| Topic | Configuration |
-| --- | --- |
-| First application | [Quick start](Samples/Quick%20start.nod) |
-| Web client | [Web Client](Samples/Web%20Client.nod) |
-| Local and server nodes | [Working with nodes locally and in the cloud](Samples/Working%20with%20nodes%20locally%20and%20in%20the%20cloud.nod) |
-| NodaScript | [English](Samples/config_NodaScript_EN.nod), [Russian](Samples/config_NodaScript_RU.nod) |
-| Balances and movements | [Quant Ledger](Samples/quant_ledger_demo.nod) |
-| Camera and recognition | [ActiveCV](Samples/config_ActiveCV.nod) |
-| Messages and discussions | [Chat samples](Samples/config_Chat%20samples.nod) |
-| Files and media | [Media demo](Samples/NodaLayout_Media_Demo_final.nod) |
-| Custom section form | [Section form](Samples/Demo_Section_Form.nod) |
-| Offline OSM / Yandex maps | [OSM](Samples/OSMMap_Demo_offline_final.nod), [Yandex](Samples/YandexMap_Demo_final.nod) |
-
-## Repository and self-hosting
-
-- [NodaLogicDesigner](NodaLogicDesigner/) — Python/Flask server, configurator, web client, API and communication mechanisms.
-- [Samples](Samples/) — example `.nod` configurations.
-- [LLM.txt](LLM.txt) — instructions for configuration generation.
-- [static_readme](static_readme/) — illustrations for this overview.
-
-Self-hosting requires a Python environment compatible with [requirements.txt](NodaLogicDesigner/requirements.txt), installation-specific settings and the services used by your solution. The full entry point is [app.py](NodaLogicDesigner/app.py); the repository also contains [short_app.py](NodaLogicDesigner/short_app.py). Review the selected entry point and its dependencies before deployment: the current snapshot requires manual setup, and the hosted nmaker.pw service includes additional components. See [self-hosting notes](docs/self-hosting.md).
-
-The Android app is distributed separately through the stores and the [APK links on nmaker.pw](https://nmaker.pw/#apk-releases-title).
-
-## Documentation and community
-
-- [Documentation: English](https://nodatxt.readthedocs.io/en/latest/) · [Russian](https://nodalogic-txt-ru.readthedocs.io/ru/latest/) · [Russian documentation sources](https://github.com/dvdocumentation/nodalogic_txt_ru)
-- [Platform overview](https://nmaker.pw/articles/en/platform-overview/)
-- [UI, files and section forms](https://nmaker.pw/articles/en/nodalogic_uiux_575_en/) · [Offline OSM maps](https://nmaker.pw/articles/en/osm_maps/)
-- [Trade Demo walkthrough](https://nmaker.pw/articles/en/trade-demo/)
-- [Data-level MCP](https://nodalogic-txt-ru.readthedocs.io/ru/latest/mcp.html) · [Synchronization](https://nodalogic-txt-ru.readthedocs.io/ru/latest/sync.html)
-- [Videos](https://www.youtube.com/playlist?list=PLsvLZ7PBE6oJ8WMgAMa9UJctlXDE8UJIz) · [News](https://t.me/thinknodes_ru) · [Developer community](https://t.me/nodalogic_dev)
-
-## License
-
-This repository is licensed under [GPL-3.0](LICENSE). The Android application, external model and map services, and the hosted N-Reactor service have their own distribution or service terms.
+[Platform website](https://nmaker.pw/) · [English documentation](https://nodatxt.readthedocs.io/en/latest/) · [Self-hosting](docs/self-hosting.md) · [GitHub issues](https://github.com/dvdocumentation/nodalogic/issues) · [Telegram community (Russian)](https://t.me/nodalogic_dev)
