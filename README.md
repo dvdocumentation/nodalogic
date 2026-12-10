@@ -10,6 +10,8 @@ AI makes writing code easier. NodaLogic makes individually generated application
 
 **Free platform. Your infrastructure. Your software.**
 
+**Enterprise application development:** ERP, WMS, manufacturing and custom business systems. [ERP architecture and current development](https://nmaker.pw/en/erp/?utm_source=github&utm_medium=repository&utm_campaign=discovery) · [Platform technical profile](https://nmaker.pw/en/platform/?utm_source=github&utm_medium=repository&utm_campaign=discovery).
+
 ## Quick Start
 
 <table>
@@ -140,7 +142,7 @@ N-Reactor is an optional paid service for individual products, based on domain m
 | **nGenie** | In-app assistant for data, documents, reports and context-aware actions; extensible skills and handler integration. |
 | **Runtime MCP** | External AI clients operate an application through permitted data and business methods. |
 
-Use your own agent or the platform’s AI tools. MCP Pro is optional, with a subscription model planned; runtime MCP access depends on configured permissions. [MCP guide (RU)](https://nodalogic-txt-ru.readthedocs.io/ru/latest/mcp.html).
+Use your own agent or the platform’s AI tools. MCP Pro is an optional paid development service that can be used when development or changes are needed; runtime MCP access depends on configured permissions. [MCP guide (RU)](https://nodalogic-txt-ru.readthedocs.io/ru/latest/mcp.html).
 
 ## License and resources
 
