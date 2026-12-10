@@ -3326,7 +3326,7 @@ class Node:
         return {"ok": True, "rows": written}
 
     @classmethod
-    def bulk_upsert(cls, items, config_uid=None, chunk_size=1000, rebuild_indexes=True, run_handlers=True) -> dict:
+    def bulk_upsert(cls, items, config_uid=None, chunk_size=1000, rebuild_indexes=True, run_handlers=True, *, atomic=False) -> dict:
         """Insert/update many nodes with one SQLite transaction per chunk.
 
         onAcceptServer is executed against the in-memory candidate before the
@@ -3337,6 +3337,8 @@ class Node:
         values = list(items or [])
         chunk_size = max(50, min(5000, int(chunk_size or 1000)))
         total = len(values)
+        if atomic:
+            chunk_size = max(1, total)
         written = 0
         started = time.perf_counter()
         after_nodes = []

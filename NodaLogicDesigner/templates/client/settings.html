@@ -66,6 +66,12 @@
         <div class="form-text">{{_('Shows nGenie in sections and node forms. Enabled by default. Runtime ngenie() calls in handlers and timers are not disabled.')}}</div>
       </div>
 
+      <div class="form-check form-switch mb-3">
+        <input class="form-check-input" type="checkbox" role="switch" id="ngenie_confirm_changes" name="ngenie_confirm_changes" value="1" {% if ngenie_confirm_changes %}checked{% endif %}>
+        <label class="form-check-label" for="ngenie_confirm_changes">{{ 'Подтверждать изменения nGenie' if (get_locale()|string).startswith('ru') else 'Confirm nGenie changes' }}</label>
+        <div class="form-text">{{ 'Перед записью показывать список объектов и действий с ОК / Отмена.' if (get_locale()|string).startswith('ru') else 'Review the list of objects and actions before writing, with OK / Cancel.' }}</div>
+      </div>
+
       {% if is_admin %}
       <hr>
       <h5 class="card-title">{{_('Admin')}}</h5>

@@ -133,6 +133,7 @@ def chat_completion(
     require_json: bool = False,
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
+    model_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Call the configured OpenAI-compatible provider with transient retries.
 
@@ -157,6 +158,8 @@ def chat_completion(
     extra_body = creds.get("extra_body") or creds.get("openai_extra_body")
     if isinstance(extra_body, dict):
         payload.update(extra_body)
+    if model_override:
+        payload["model"] = model_override
 
     response_format_added = False
     if require_json and "response_format" not in payload:

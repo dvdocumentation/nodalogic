@@ -1,12 +1,12 @@
 {% extends "client/base.html" %}
 {% block content %}
 
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css">
-<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js"></script>
-<script src="https://cdn.jsdelivr.net/gh/WebCoder49/code-input@2.3/code-input.min.js"></script>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/WebCoder49/code-input@2.3/code-input.min.css">
-<script src="https://cdn.jsdelivr.net/gh/WebCoder49/code-input@2.3/plugins/indent.min.js"></script>
+<link rel="stylesheet" href="{{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css') }}">
+<script src="{{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js') }}"></script>
+<script src="{{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js') }}"></script>
+<script src="{{ asset_url('https://cdn.jsdelivr.net/gh/WebCoder49/code-input@2.3/code-input.min.js') }}"></script>
+<link rel="stylesheet" href="{{ asset_url('https://cdn.jsdelivr.net/gh/WebCoder49/code-input@2.3/code-input.min.css') }}">
+<script src="{{ asset_url('https://cdn.jsdelivr.net/gh/WebCoder49/code-input@2.3/plugins/indent.min.js') }}"></script>
 
 {% if section_form_mode|default(false) %}
 <style>
@@ -1043,7 +1043,8 @@
         <div id="nlNGenieClarifications" class="nl-ngenie-clarifications" style="display:none;"></div>
       </div>
       <div class="modal-footer nl-ngenie-modal-footer d-block p-2">
-        <textarea id="nlNGeniePrompt" class="form-control form-control-sm" rows="2" placeholder="{{ _('Example: add two tractor rows to this order') }}"></textarea>
+        {% include "ngenie_provider_picker.html" %}
+          <textarea id="nlNGeniePrompt" class="form-control form-control-sm" rows="2" placeholder="{{ _('Example: add two tractor rows to this order') }}"></textarea>
         <div class="mt-2">
           <input id="nlNGenieFiles" class="form-control form-control-sm" type="file" multiple>
           <div id="nlNGenieFilesLabel" class="form-text">{{ _('Attach files to this node through nGenie.') }}</div>
@@ -2133,6 +2134,7 @@ window.addEventListener("message", function(event){
   if (data.type === "nodes_refresh") {
     const el = document.getElementById("nlNodeFormModal");
     if (el) el.__nlNodeFormHadChange = true;
+    if (SECTION_FORM_MODE && typeof window.nlRefreshSectionForm === "function") window.nlRefreshSectionForm();
     scheduleProjectionRefreshFromChild("child_node_saved");
   } else if (data.type === "nl_node_form_close") {
     const el = document.getElementById("nlNodeFormModal");
@@ -2140,6 +2142,7 @@ window.addEventListener("message", function(event){
       el.__nlNodeFormHadChange = true;
       try { bootstrap.Modal.getOrCreateInstance(el).hide(); } catch(_) {}
     }
+    if (SECTION_FORM_MODE && typeof window.nlRefreshSectionForm === "function") window.nlRefreshSectionForm();
     scheduleProjectionRefreshFromChild("child_node_closed");
   }
 });
@@ -2149,12 +2152,6 @@ function openUrlMaybeNodeForm(url){
   const u = String(url || "").trim();
   if (!u) return false;
 
-  // Rows of a section-hosted table open as ordinary nodes in the parent client,
-  // never as another nested form inside the embedded section iframe.
-  if (SECTION_FORM_MODE && window.parent && window.parent !== window) {
-    try { window.parent.location.href = u; return true; } catch(_) {}
-  }
-
   // Try to get /client/node/<cfg>/<class>/<id> from URL
   const m = u.match(/\/(?:client\/)?node\/([^\/]+)\/([^\/]+)\/([^\/\?#]+)/);
   if (m) {
@@ -2163,14 +2160,15 @@ function openUrlMaybeNodeForm(url){
     const id  = decodeURIComponent(m[3]);
     const name = nodeWinNameByParts(cfg, cls, id);
 
-    if (IS_PROJECTION && openNodeFormInModal(u, `${cls}/${id}`)) return true;
-    const w = window.open(u, name);
+    const host = (()=>{try{return window.top&&typeof window.top.nlOpenWindow==='function'?window.top:window}catch(_){return window}})();
+    const w = host.nlOpenWindow ? host.nlOpenWindow(u, name) : window.open(u, name);
     if (w) { try { w.focus(); } catch(_){} }
     return true;
   }
 
   
-  const w = window.open(u, "_blank");
+  const host = (()=>{try{return window.top&&typeof window.top.nlOpenWindow==='function'?window.top:window}catch(_){return window}})();
+  const w = host.nlOpenWindow ? host.nlOpenWindow(u, "_blank") : window.open(u, "_blank");
   if (w) { try { w.focus(); } catch(_){} }
   return true;
 }
@@ -2552,7 +2550,7 @@ function nlRefreshUI(){
   const root = document.getElementById('webRoot') || document;
 
   const isInsideSpecialTable = (el) => {
-    return !!(el.closest('[data-nl-virtual-table="1"]') || el.closest('[data-nl-dataset-table="1"]'));
+    return !!el.closest('[data-nl-virtual-table="1"], [data-nl-dataset-table="1"], .nl-node-row, .nl-cover-runtime');
   };
 
   // 1. Обновляем шаблонные атрибуты, но НЕ внутри virtual/dataset tables
@@ -2587,7 +2585,7 @@ function nlRefreshUI(){
 
   // 3. Обновляем обычные bind-inputs, но НЕ внутри virtual/dataset tables
   nlRefreshBoundInputs({
-    skipInside: '[data-nl-virtual-table="1"], [data-nl-dataset-table="1"]'
+    skipInside: '[data-nl-virtual-table="1"], [data-nl-dataset-table="1"], .nl-node-row, .nl-cover-runtime'
   });
 
   // 4. Спец-таблицы рендерим отдельно, их DOM не трогаем общим refresh
@@ -3098,17 +3096,10 @@ async function fireOnInputWeb(payload){
           if (u.config_uid && u.class_name && u.node_id) {
             const targetUrl = `/client/node/${encodeURIComponent(u.config_uid)}/${encodeURIComponent(u.class_name)}/${encodeURIComponent(u.node_id)}`;
 
-            if (SECTION_FORM_MODE && window.parent && window.parent !== window) {
-              window.parent.location.href = targetUrl;
-              return;
-            }
-            if (u.new_tab) {
-              const winName = nodeWinNameByParts(u.config_uid, u.class_name, u.node_id);
-              const w = window.open(targetUrl, winName);   
-              if (w) { try { w.focus(); } catch(_){} }
-            } else {
-              window.location.href = targetUrl;
-            }
+            const winName = nodeWinNameByParts(u.config_uid, u.class_name, u.node_id);
+            const host = (()=>{try{return window.top&&typeof window.top.nlOpenWindow==='function'?window.top:window}catch(_){return window}})();
+            const w = host.nlOpenWindow ? host.nlOpenWindow(targetUrl, winName) : window.open(targetUrl, winName);
+            if (w) { try { w.focus(); } catch(_){} }
             return;
           }
         } catch(_){}
@@ -3150,6 +3141,20 @@ async function fireOnInputWeb(payload){
   try { await nlRunLocalPostNodaScript("onInputWeb", payload || {}); } catch(_){}
   try { nlRefreshUI(); } catch(_) {}
 }
+
+let nlSectionRefreshRunning = false;
+let nlSectionRefreshPending = false;
+window.nlRefreshSectionForm = async function(){
+  if (!SECTION_FORM_MODE) return;
+  if (nlSectionRefreshRunning) { nlSectionRefreshPending = true; return; }
+  nlSectionRefreshRunning = true;
+  try {
+    do {
+      nlSectionRefreshPending = false;
+      await fireOnInputWeb({listener:"__section_show", id:"__section_show"});
+    } while (nlSectionRefreshPending);
+  } finally { nlSectionRefreshRunning = false; }
+};
 
 function snapshotWebFormIntoData(){
   const root = document.getElementById("webRoot");
@@ -3287,13 +3292,10 @@ async function fireOnClickWeb(payload, target_class = "", target_node = "", opti
       const u = j.open;
       if (u.config_uid && u.class_name && u.node_id) {
         const targetUrl = `/client/node/${encodeURIComponent(u.config_uid)}/${encodeURIComponent(u.class_name)}/${encodeURIComponent(u.node_id)}`;
-        if (u.new_tab) {
-          const winName = nodeWinNameByParts(u.config_uid, u.class_name, u.node_id);
-          const w = window.open(targetUrl, winName);
-          if (w) { try { w.focus(); } catch(_){} }
-        } else {
-          window.location.href = targetUrl;
-        }
+        const winName = nodeWinNameByParts(u.config_uid, u.class_name, u.node_id);
+        const host = (()=>{try{return window.top&&typeof window.top.nlOpenWindow==='function'?window.top:window}catch(_){return window}})();
+        const w = host.nlOpenWindow ? host.nlOpenWindow(targetUrl, winName) : window.open(targetUrl, winName);
+        if (w) { try { w.focus(); } catch(_){} }
         return;
       }
     } catch(_){}
@@ -3446,7 +3448,6 @@ function openProjectionObject(el){
   const cls = el.getAttribute("data-class") || "";
   const id = el.getAttribute("data-id") || "";
   const winName = nodeWinNameByParts(cfg, cls, id);
-  if (openNodeFormInModal(url, `${cls}/${id}`)) return;
   const w = window.open(url, winName);
   if (w) { try { w.focus(); } catch(_){} }
 }
@@ -4135,10 +4136,8 @@ async function createScheduleProjectionObjectFromCell(cell){
     const nid = j.node_id || "";
     const cfg = j.config_uid || CONFIG_UID;
     const url = `/client/node/${encodeURIComponent(cfg)}/${encodeURIComponent(createClass)}/${encodeURIComponent(nid)}`;
-    if (!openNodeFormInModal(url, `${createClass}/${nid}`)) {
-      const w = window.open(url, nodeWinNameByParts(cfg, createClass, nid));
-      if (w) { try { w.focus(); } catch(_){} }
-    }
+    const w = window.open(url, nodeWinNameByParts(cfg, createClass, nid));
+    if (w) { try { w.focus(); } catch(_){} }
     projectionStatus("");
     try { await loadScheduleProjection({skipRun:true, forceReload:true}); } catch(_){ }
   } catch(e) {
@@ -6120,9 +6119,11 @@ async function doRegister(){
   }
 }
 
+let nlDeleteInProgress = false;
 async function doDelete(){
+  if (nlDeleteInProgress || !confirm("Delete node?")) return;
+  nlDeleteInProgress = true;
   fireOnClickWeb({listener:"btnDelete"});
-  if(!confirm("Delete node?")) return;
   setSideStatus("deleting...");
   try{
     const r = await fetch(API_DELETE, {
@@ -6131,11 +6132,15 @@ async function doDelete(){
       body: JSON.stringify({repo_id: REPO_ID, class_name: CLASS_NAME, node_id: NODE_ID})
     });
     const j = await r.json();
-    if(!j.ok){ setSideStatus(""); alert(j.error || "delete failed"); return; }
+    if(!j.ok){ nlDeleteInProgress = false; setSideStatus(""); alert(j.error || "delete failed"); return; }
     setSideStatus("deleted");
-    if (nlNotifyParentNodeForm("close")) return;
-    window.close();
+    for (const id of ["btnDelete", "btnSave", "btnSaveClose"]) {
+      const button = document.getElementById(id);
+      if (button) button.disabled = true;
+    }
+    nlFinishNodeFormClose();
   }catch(e){
+    nlDeleteInProgress = false;
     setSideStatus("");
     alert("delete failed: " + e);
   }
@@ -6143,7 +6148,12 @@ async function doDelete(){
 
 function doClose(){
   fireOnClickWeb({listener:"btnClose"});
+  nlFinishNodeFormClose();
+}
 
+function nlFinishNodeFormClose(){
+  // A modal or workspace iframe is closed by its actual parent, not window.close().
+  if (nlNotifyParentNodeForm("close")) return;
   // 1) If this form was opened from the section list (window.open), refresh opener and close.
   try {
     if (window.opener && !window.opener.closed) {
@@ -6151,12 +6161,13 @@ function doClose(){
       window.opener.postMessage({type:"nodes_refresh"}, window.location.origin);
       try { window.opener.focus(); } catch(_) {}
       window.close();
+      // Browsers can refuse close() for a manually opened tab.
+      window.setTimeout(() => {
+        if (!window.closed && !nlReturnToReferrer(true)) window.location.href = SECTIONS_HOME;
+      }, 100);
       return;
     }
   } catch(_) {}
-
-  // 2) If this form is inside a projection modal iframe, ask the parent to close the modal and refresh.
-  if (nlNotifyParentNodeForm("close")) return;
 
   // 3) Otherwise return to the exact previous page. nGenie uses history.back
   // so the already open chat/result remains intact.
@@ -6950,7 +6961,7 @@ window.addEventListener("DOMContentLoaded", () => {
   // A node embedded as a section form is initialized through CommonEvents.
   // Ordinary node forms keep their original lifecycle untouched.
   if (SECTION_FORM_MODE) {
-    try { fireOnInputWeb({listener:"__section_show", id:"__section_show"}); } catch(_) {}
+    try { window.nlRefreshSectionForm(); } catch(_) {}
   }
 });
 
@@ -7288,6 +7299,7 @@ function collectChangedForObject(dst, el){
 function refreshVirtualEditorTemplates(bodyEl){
   if (!bodyEl) return;
   bodyEl.querySelectorAll('*').forEach((el) => {
+    if (el.closest('.nl-node-row, .nl-cover-runtime')) return;
     Array.from(el.attributes || []).forEach((attr) => {
       const name = attr && attr.name ? String(attr.name) : '';
       if (!name.startsWith('data-nl-tpl-')) return;
@@ -7778,6 +7790,7 @@ document.addEventListener("DOMContentLoaded", function () {
     return rows;
   }
   function busy(v){
+    const aiPicker = document.getElementById('nlAiProvider'); if (aiPicker) aiPicker.disabled = !!v;
     state.busy = !!v;
     const btn = document.getElementById('nlNGenieSend');
     if (btn) btn.disabled = !!v;
@@ -7900,7 +7913,10 @@ document.addEventListener("DOMContentLoaded", function () {
     updateFilesLabel();
     return out;
   }
-  async function post(payload){
+  let nlAiTurnProvider = "default";
+async function post(payload){
+    if (!payload.clarification_response) nlAiTurnProvider = document.getElementById('nlAiProvider')?.value || 'default';
+    payload.ai_provider = nlAiTurnProvider;
     const r = await fetch(API_NGENIE_CHAT, {method:'POST', headers:{'Content-Type':'application/json'}, credentials:'same-origin', body: JSON.stringify(payload)});
     const j = await r.json();
     if (!j || !j.ok) throw new Error((j && j.error) || 'nGenie error');

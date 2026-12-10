@@ -37,8 +37,6 @@ from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import quote, unquote
 
-from extensions import db
-
 # Fixed storage contract: changing these values after data exists would reinterpret
 # SQL columns, so they are intentionally not environment-configurable.
 MAX_RESOURCES = 16
@@ -182,7 +180,11 @@ def configure_engine(engine: Any) -> None:
 
 
 def _engine():
-    return _ENGINE_OVERRIDE or db.engine
+    if _ENGINE_OVERRIDE is not None:
+        return _ENGINE_OVERRIDE
+    from extensions import db
+
+    return db.engine
 
 
 def available() -> bool:
@@ -446,7 +448,7 @@ def _resolve_scope(scope: Optional[str] = None) -> str:
     except Exception:
         pass
     raise ScopeRequiredError(
-        "quant_ledger scope is unknown. Call it inside a server handler or pass scope= explicitly."
+        "quant_ledger scope is unknown. Call it inside a handler or pass scope= explicitly."
     )
 
 
@@ -559,9 +561,13 @@ class LedgerTransaction:
         if self._connection is not None:
             raise QuantLedgerError("Transaction is already open")
         ensure_schema()
-        self._connection = _open_raw_connection()
-        cursor = self._connection.cursor()
-        cursor.execute("BEGIN IMMEDIATE")
+        connection = _open_raw_connection()
+        try:
+            connection.cursor().execute("BEGIN IMMEDIATE")
+        except BaseException:
+            connection.close()
+            raise
+        self._connection = connection
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
@@ -592,6 +598,25 @@ class LedgerTransaction:
                 "A move failed inside the transaction; all linked moves were rolled back"
             ) from self._failure
         return False
+
+    def space_balances(self, space):
+        """Read current balances under this transaction's write lock."""
+        cur=self._connection.cursor()
+        cur.execute(f"SELECT * FROM {BALANCE_TABLE} WHERE scope=? AND space=?", (self.scope,_validate_space(space)))
+        return [_balance_from_dict(_row_dict(cur,row)) for row in cur.fetchall()]
+
+    def quant_movements(self, space, quant):
+        normalized=_normalize_quant(quant)
+        cursor=self._connection.cursor()
+        cursor.execute(f"SELECT * FROM {MOVEMENT_TABLE} WHERE scope=? AND space=? AND quant_hash=? AND quant=? ORDER BY period,id",
+                       (self.scope,_validate_space(space),_hash(normalized),normalized))
+        return _movement_rows([_row_dict(cursor,row) for row in cursor.fetchall()])
+
+    def operation_exists(self, operation_id):
+        cur=self._connection.cursor()
+        cur.execute(f"SELECT 1 FROM {MOVEMENT_TABLE} WHERE scope=? AND operation_id=? LIMIT 1",
+                    (self.scope,operation_id))
+        return cur.fetchone() is not None
 
     def move(
         self,
@@ -1317,6 +1342,10 @@ def select_movements(
         sql += " LIMIT ?"
         params.append(max(0, int(limit)))
     rows = _query(sql, params)
+    return _movement_rows(rows)
+
+
+def _movement_rows(rows):
     out: List[MovementRow] = []
     for row in rows:
         try:

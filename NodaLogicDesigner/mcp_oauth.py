@@ -90,7 +90,13 @@ def _public_base():
     base = os.getenv("MCP_PUBLIC_BASE_URL") or getattr(MAIN, "PUBLIC_API_BASE_URL", "")
     base = str(base).rstrip("/")
     parts = urlsplit(base)
-    if parts.scheme != "https" or not parts.netloc or parts.path not in ("", "/"):
+    local_http = (
+        os.getenv("NODA_SELF_HOSTED") == "1"
+        and parts.scheme == "http"
+        and parts.hostname == "127.0.0.1"
+        and base == getattr(MAIN, "PUBLIC_API_BASE_URL", "")
+    )
+    if (parts.scheme != "https" and not local_http) or not parts.netloc or parts.path not in ("", "/"):
         raise RuntimeError("MCP_PUBLIC_BASE_URL must be the HTTPS public origin")
     return base
 

@@ -2,13 +2,15 @@
 <html>
 <head>
     <title>{{ title }}</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link rel="shortcut icon" href="{{ url_for('static', filename='favicon.ico') }}">
+    <link href="{{ asset_url('https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css') }}" rel="stylesheet">
+    {% include 'favicon.html' %}
     <link rel="stylesheet"
-      href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.0/font/bootstrap-icons.css">
+      href="{{ asset_url('https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.0/font/bootstrap-icons.css') }}">
     <style>
   {{ nl_css | safe }}
   .nl-platform-release{color:#8993a4;font-size:.68rem;font-weight:400;letter-spacing:.01em;white-space:nowrap;}
+  .nl-load-spinner{display:inline-block;width:.9rem;height:.9rem;border:.15rem solid currentColor;border-right-color:transparent;border-radius:50%;animation:nl-spin .7s linear infinite;}
+  @keyframes nl-spin{to{transform:rotate(360deg)}}
   @media(max-width:767.98px){.nl-platform-release{display:none;}}
 
   /* top message stack */
@@ -82,7 +84,7 @@
   </div>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+<script src="{{ asset_url('https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js') }}"></script>
 
 <div id="nlWindowWorkspace" aria-label="{{ _('Open windows') }}" style="display:none">
   <div class="nl-window-bar">
@@ -294,7 +296,31 @@ window.Dialog = function(spec, onResult){
 
 <script>
 (function(){
-  if(!{{ 'true' if one_window_mode else 'false' }} || window.parent!==window) return;
+  if(!{{ 'true' if one_window_mode else 'false' }}) return;
+  // Every same-origin iframe, including nested web_form_node and SVG form
+  // frames, forwards node navigation to the top-level client's tab manager.
+  // Installing this bridge in each document is necessary because click events
+  // do not bubble across iframe boundaries.
+  if(window.parent!==window){
+    const nativeOpen=window.open.bind(window);
+    window.nlOpenWindow=(url,name,features)=>{
+      try{if(window.top&&typeof window.top.nlOpenWindow==='function')return window.top.nlOpenWindow(url,name,features)}catch(_){}
+      return nativeOpen(url,name,features);
+    };
+    window.open=(url,name,features)=>window.nlOpenWindow(url,name,features);
+    const getHref=a=>a&&((a.getAttribute&&a.getAttribute('href'))||a.href||'');
+    const getTarget=a=>a&&((a.getAttribute&&a.getAttribute('target'))||a.target||'');
+    const isNode=url=>{try{const u=new URL(url,location.href);return /^\/client\/node\/[^/]+\/[^/]+\/[^/?#]+$/.test(u.pathname)}catch(_){return false}};
+    document.addEventListener('click',ev=>{
+      const a=ev.target.closest&&ev.target.closest('a[href],a');
+      if(!a||ev.defaultPrevented||ev.button!==0||ev.ctrlKey||ev.metaKey||ev.shiftKey||ev.altKey)return;
+      const url=getHref(a),target=getTarget(a);
+      let internal=false;try{internal=new URL(url,location.href).origin===location.origin}catch(_){}
+      if(!internal||(!isNode(url)&&(!target||target==='_self')))return;
+      ev.preventDefault();ev.stopPropagation();window.nlOpenWindow(url,target||'_blank');
+    },true);
+    return;
+  }
   const workspace=document.getElementById('nlWindowWorkspace');
   const tabsEl=document.getElementById('nlWindowTabs');
   const framesEl=document.getElementById('nlWindowFrames');
@@ -306,6 +332,14 @@ window.Dialog = function(spec, onResult){
   const diagnosticsKey='nl-client-open-diagnostics-v1';
   const originalOpen=window.open.bind(window);
   function sameOrigin(url){try{return new URL(url,location.href).origin===location.origin}catch(_){return false}}
+  function anchorUrl(a){return a&&((a.getAttribute&&a.getAttribute('href'))||a.href||'')}
+  function anchorTarget(a){return a&&((a.getAttribute&&a.getAttribute('target'))||a.target||'')}
+  function isNodeUrl(url){try{return /^\/client\/node\/[^/]+\/[^/]+\/[^/?#]+(?:[?#].*)?$/.test(new URL(url,location.href).pathname+new URL(url,location.href).search+new URL(url,location.href).hash)}catch(_){return false}}
+  function captureAnchor(ev,owner){
+    const a=ev.target.closest&&ev.target.closest('a[href],a');if(!a||ev.defaultPrevented||ev.button!==0||ev.ctrlKey||ev.metaKey||ev.shiftKey||ev.altKey)return;
+    const url=anchorUrl(a),target=anchorTarget(a);if(!sameOrigin(url)||(!isNodeUrl(url)&&(!target||target==='_self')))return;
+    ev.preventDefault();ev.stopPropagation();recordOpenDiagnostic('anchor-captured',{url,name:target||'_blank'});window.nlOpenWindow(url,target||'_blank');
+  }
   let diagnosticEvents=[];
   try{diagnosticEvents=JSON.parse(sessionStorage.getItem(diagnosticsKey)||'[]');if(!Array.isArray(diagnosticEvents))diagnosticEvents=[]}catch(_){}
   function recordOpenDiagnostic(type,details){
@@ -341,6 +375,27 @@ window.Dialog = function(spec, onResult){
     if(activeId===id){activeId=null;if(tabs.length)activate(tabs[Math.min(idx,tabs.length-1)].id);else workspace.style.display='none'}
     persistTabs();
   }
+  window.addEventListener('message', event => {
+    if (event.origin !== window.location.origin) return;
+    const data = event.data || {};
+    if (data.type !== 'nodes_refresh' && data.type !== 'nl_node_form_close') return;
+    const sourceTab = tabs.find(t => t.frame.contentWindow === event.source);
+    if (data.type === 'nl_node_form_close') {
+      if (!sourceTab) return;
+      removeTab(sourceTab.id);
+      if (typeof window.loadSection === 'function') window.loadSection();
+    }
+    // The top-level section handles nodes_refresh itself. Other open section
+    // tabs need the same notification because their iframe is not the opener.
+    for (const t of tabs) {
+      if (t === sourceTab) continue;
+      try {
+        const path = new URL(t.url, window.location.origin).pathname;
+        if (!/^\/client\/section(?:s(?:\/|$)|\/)/.test(path)) continue;
+        t.frame.contentWindow.postMessage({type:'nodes_refresh', source:'workspace'}, window.location.origin);
+      } catch (_) {}
+    }
+  });
   function addTab(url,name){
     const absolute=new URL(url,location.href).href;
     if(name&&name!=='_blank'){const old=tabs.find(t=>t.name===name);if(old){recordOpenDiagnostic('tab-reused',{name,url:absolute,previousUrl:old.url});if(old.url!==absolute){old.url=absolute;old.frame.src=absolute}activate(old.id);workspace.style.display='flex';return old.frame.contentWindow}}
@@ -358,7 +413,7 @@ window.Dialog = function(spec, onResult){
       try{Object.defineProperty(child,'close',{configurable:true,value:()=>removeTab(id)});}catch(_){try{child.close=()=>removeTab(id)}catch(__){}}
       try{
         const style=child.document.createElement('style');style.textContent='body>nav.navbar{display:none!important} body>.container-fluid.mt-4{margin-top:0!important;padding:12px!important} .nl-menu-card{display:none!important} .row>.col-xl-3{display:none!important} .row>.col-xl-9{width:100%!important;flex:0 0 100%!important}';child.document.head.appendChild(style);
-        child.document.addEventListener('click',ev=>{const a=ev.target.closest&&ev.target.closest('a[target]');if(!a||!a.target||a.target==='_self'||ev.defaultPrevented||ev.button!==0||ev.ctrlKey||ev.metaKey||ev.shiftKey||ev.altKey||!sameOrigin(a.href))return;ev.preventDefault();recordOpenDiagnostic('iframe-anchor-captured',{url:a.href,name:a.target});window.nlOpenWindow(a.href,a.target||'_blank');},true);
+        child.document.addEventListener('click',ev=>captureAnchor(ev,child),true);
         child.document.addEventListener('keydown',ev=>{const key=ev.key==='F5'||((ev.ctrlKey||ev.metaKey)&&String(ev.key||'').toLowerCase()==='r');if(!key)return;ev.preventDefault();ev.stopPropagation();try{child.location.reload()}catch(_){}},true);
         if(child.document.title){label.textContent=child.document.title;persistTabs()}
       }catch(_){}
@@ -368,6 +423,7 @@ window.Dialog = function(spec, onResult){
     return frame.contentWindow;
   }
   window.nlOpenWindow=(url,name,features)=>{
+    try{if(window.top&&window.top!==window&&typeof window.top.nlOpenWindow==='function')return window.top.nlOpenWindow(url,name,features)}catch(_){}
     let stack='';try{stack=(new Error()).stack||''}catch(_){}
     recordOpenDiagnostic('window-open-call',{url:String(url||''),name:String(name||''),stack:stack.split('\n').slice(1,5).join('\n')});
     if(url&&sameOrigin(url))return addTab(url,name||'_blank');
@@ -389,11 +445,15 @@ window.Dialog = function(spec, onResult){
   document.addEventListener('click',e=>{
     const menuLink=e.target.closest&&e.target.closest('.nl-menu-body a[href]');
     if(menuLink&&!e.defaultPrevented&&e.button===0&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey&&sameOrigin(menuLink.href)){
-      e.preventDefault();recordOpenDiagnostic('menu-link-captured',{url:menuLink.href});addTab(menuLink.href,'_blank');return;
+      e.preventDefault();
+      const subsections = document.getElementById(menuLink.dataset.nlSubsections || '');
+      // The new tab hides its own sidebar; expand the visible sidebar here.
+      if (subsections) window.bootstrap?.Collapse.getOrCreateInstance(subsections, {toggle:false}).show();
+      recordOpenDiagnostic('menu-link-captured',{url:menuLink.href});
+      addTab(menuLink.href,'_blank');
+      return;
     }
-    const a=e.target.closest&&e.target.closest('a[target]');
-    if(!a||!a.target||a.target==='_self'||e.defaultPrevented||e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey||!sameOrigin(a.href))return;
-    e.preventDefault();recordOpenDiagnostic('anchor-captured',{url:a.href,name:a.target||'_blank'});addTab(a.href,a.target||'_blank');
+    captureAnchor(e,window);
   },true);
   window.addEventListener('message',e=>{
     if(e.origin!==location.origin||!e.data||e.data.type!=='nl_close_window')return;

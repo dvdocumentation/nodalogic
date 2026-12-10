@@ -30,6 +30,7 @@
             <div class="d-flex align-items-center">
               <a class="nl-menu-link flex-grow-1 {% if is_current %}active{% endif %}"
                  {% if s.code.startswith('ext_section_') %}data-nl-ext-section="{{ s.code|e }}"{% endif %}
+                 {% if s.children %}data-nl-subsections="{{ child_id }}"{% endif %}
                  href="{{ url_for('client.section_view', section_code=scode, config_uid=scfg) }}"><span class="text-truncate">{{ s.name }}</span></a>
               {% if s.children %}
                 <button type="button" class="btn btn-sm{% if not is_current %} collapsed{% endif %}" data-bs-toggle="collapse" data-bs-target="#{{ child_id }}"
@@ -108,9 +109,12 @@
       <button id="btnRefresh" class="btn btn-primary btn-sm" type="button">{{_('Refresh')}}</button>
       <button id="btnDashboardEdit" class="btn btn-outline-secondary btn-sm" type="button" title="{{ _('Edit layout') }}" aria-label="{{ _('Edit layout') }}"><i class="bi bi-gear-fill"></i></button>
       <button id="btnDashboardSave" class="btn btn-success btn-sm" type="button" style="display:none;">{{ _('Save layout') }}</button>
-      <span id="status" class="text-muted small"></span>
+      <span id="status" class="text-muted small d-inline-flex align-items-center gap-2" role="status" aria-live="polite"><span class="nl-load-spinner d-none" aria-hidden="true"></span><span class="nl-status-text"></span></span>
       <input id="q" type="hidden" value="">
-      <input id="autoToggle" type="checkbox" checked style="display:none;">
+      <label class="form-check-label mb-0 text-nowrap">
+        <input id="autoToggle" class="form-check-input me-1" type="checkbox">
+        {{_('auto refresh')}} ({{ auto_refresh }}s)
+      </label>
       <button id="btnSaveSoloSel" type="button" style="display:none;"></button>
       <button id="btnTable" type="button" style="display:none;"></button>
       <button id="btnGrid" type="button" style="display:none;"></button>
@@ -124,7 +128,7 @@
       <button id="btnSaveSoloSel" class="btn btn-outline-primary btn-sm" type="button">{{_('Save to Solo')}}</button>
 
       <label class="form-check-label mb-0 text-nowrap">
-        <input id="autoToggle" class="form-check-input me-1" type="checkbox" checked>
+        <input id="autoToggle" class="form-check-input me-1" type="checkbox">
         {{_('auto refresh')}} ({{ auto_refresh }}s)
       </label>
 
@@ -135,7 +139,7 @@
 
       <button id="classVisibilityLink" class="btn btn-link btn-sm text-nowrap p-0" type="button" data-bs-toggle="modal" data-bs-target="#classVisibilityModal"></button>
 
-      <span id="status" class="text-muted small"></span>
+      <span id="status" class="text-muted small d-inline-flex align-items-center gap-2" role="status" aria-live="polite"><span class="nl-load-spinner d-none" aria-hidden="true"></span><span class="nl-status-text"></span></span>
     </div>
     {% endif %}
 
@@ -1068,7 +1072,13 @@ function buildFilterParams(){
 }
 
 function setStatus(text) {
-  document.getElementById("status").textContent = text || "";
+  const status = document.getElementById("status");
+  if (!status) return;
+  const label = status.querySelector('.nl-status-text');
+  const spinner = status.querySelector('.nl-load-spinner');
+  const value = text || '';
+  if (label) label.textContent = value; else status.textContent = value;
+  if (spinner) spinner.classList.toggle('d-none', !/^Loading/i.test(value));
 }
 function escapeHtml(str) {
   return (str || "")
@@ -1984,6 +1994,12 @@ async function loadSection() {
         frame.style.border = '0';
         frame.setAttribute('title', 'Section form');
         sectionFormHost.appendChild(frame);
+      } else {
+        try {
+          if (typeof frame.contentWindow.nlRefreshSectionForm === 'function') {
+            frame.contentWindow.nlRefreshSectionForm();
+          }
+        } catch (_) {}
       }
       setStatus('');
       window.__lastAppliedSearch = q;
@@ -2132,7 +2148,7 @@ document.getElementById("autoToggle").addEventListener("change", () => {
 
 // init
 loadSection();
-startAuto();
+if (document.getElementById("autoToggle").checked) startAuto();
 
 // If a node form is opened in a new tab/window, it can ask us to refresh.
 let _lastFocusRefresh = 0;
@@ -2216,12 +2232,9 @@ async function fireCommonEvent(repo_id, event_name, payload){
   // "Добавить операцию"). Honor the same _open() response as node forms do.
   if (j.open && j.open.config_uid && j.open.class_name && j.open.node_id) {
     const u = `/client/node/${encodeURIComponent(j.open.config_uid)}/${encodeURIComponent(j.open.class_name)}/${encodeURIComponent(j.open.node_id)}`;
-    if (j.open.new_tab) {
-      const w = window.open(u, '_blank');
-      if (w) { try { w.focus(); } catch(_){} }
-    } else {
-      window.location.href = u;
-    }
+    const host = (()=>{try{return window.top&&typeof window.top.nlOpenWindow==='function'?window.top:window}catch(_){return window}})();
+    const w = host.nlOpenWindow ? host.nlOpenWindow(u, '_blank') : window.open(u, '_blank');
+    if (w) { try { w.focus(); } catch(_){} }
   }
 
   return j;

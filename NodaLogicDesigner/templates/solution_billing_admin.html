@@ -25,6 +25,10 @@
     </div>
     <div class="card-body">
       <form method="post" action="{{ url_for('solutions_admin_prices_update') }}">
+        <div class="row g-2 align-items-end mb-3">
+          <div class="col-md-4"><label class="form-label fw-semibold" for="mcpProMonthlyPrice">MCP Pro — подписка на 30 дней (₽)</label><input id="mcpProMonthlyPrice" class="form-control" type="number" min="1" step="0.01" name="mcp_pro_monthly_price" value="{{ mcp_pro_price.amount_value }}" required></div>
+          <div class="col-md-8 small text-muted">Подписка начинается после подтверждения оплаты. Продление добавляет 30 дней к текущему сроку.</div>
+        </div>
         <div class="table-responsive">
           <table class="table align-middle mb-3">
             <thead>

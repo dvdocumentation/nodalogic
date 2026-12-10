@@ -32,9 +32,15 @@
       </a>
     {% endif %}
 
+    {% if show_ai_repository %}
+      <a class="btn btn-lg btn-outline-secondary py-4" href="{{ url_for('ai_engine.admin') }}">
+        {{ _('AI repository') }}
+      </a>
+    {% endif %}
+
     {% if current_user.can_designer and solutions_available is defined and solutions_available %}
       <a class="btn btn-lg btn-outline-secondary py-4" href="{{ url_for('solutions_page') }}">
-        {{ _('Solutions') }}
+        N-Reactor (Solutions)
       </a>
     {% endif %}
 

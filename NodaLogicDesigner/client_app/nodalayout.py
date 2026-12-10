@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import mimetypes
 import os
@@ -1100,7 +1101,8 @@ def _render_indicator_chart_html(kind: str, el: Dict[str, Any], node_data: Dict[
         svg = _render_pie_svg(el, node_data)
     else:
         svg = _render_xy_svg(kind, el, node_data)
-    return f'<div class="nl-chart nl-chart-{escape(kind)}"{style_attr}>{svg}</div>'
+    height_class = " nl-chart-fixed-height" if isinstance(el.get("height"), (int, float)) and el["height"] > 0 else ""
+    return f'<div class="nl-chart nl-chart-{escape(kind)}{height_class}"{style_attr}>{svg}</div>' 
 
 
 def render_nodalayout_html(
@@ -1236,7 +1238,11 @@ def render_nodalayout_html(
 
             # Build a stable (but unique enough) prefix for nested tabs.
             tabs_id = str(el.get("id") or "tabs")
-            prefix = f"nl-tabs-{tabs_id}-{abs(hash((tabs_id, str(ctx_target.get('node_id') or ''))))%100000}"
+            # Python hash() is salted per worker. Use a deterministic digest so
+            # the active tab survives a refresh handled by another worker.
+            tab_key = json.dumps([tabs_id, str(ctx_target.get("node_id") or "")], ensure_ascii=False)
+            digest = hashlib.sha256(tab_key.encode("utf-8")).hexdigest()[:10]
+            prefix = f"nl-tabs-{tabs_id}-{digest}"
 
             # Determine active tab
             active_id = str(el.get("active") or "").strip()
@@ -2925,6 +2931,13 @@ def render_nodalayout_html(
                 except Exception:
                     weight = 1
                 ext_cell_style = f' style="--nl-extension-weight:{weight}"'
+            # Android width=0 + w means distribute the available row width.
+            # The flex item is the wrapper cell, not the chart/card inside it.
+            if isinstance(el, dict) and not el.get("extension_field") and el.get("width") == 0:
+                weight = el.get("w")
+                if isinstance(weight, (int, float)) and not isinstance(weight, bool) and weight > 0:
+                    cell_cls += " nl-cell-weighted"
+                    ext_cell_style = f' style="--nl-cell-weight:{float(weight)}"'
             out.append(f'<div class="{cell_cls}" data-col="{c_i}"{ext_cell_attr}{ext_cell_style}>')
             out.append(render_inline(el))
             out.append("</div>")
@@ -2965,6 +2978,8 @@ DEFAULT_NL_CSS = """
 }
 
 
+.nl-row > .nl-cell.nl-cell-weighted{flex:var(--nl-cell-weight,1) 1 0;max-width:none;min-width:0}
+.nl-row > .nl-cell.nl-cell-weighted > .nl-chart{width:100%;min-width:0}
 .nl-cell-full{flex:1 1 100%; width:100%; min-width:0; max-width:100%}
 
 
@@ -3346,6 +3361,7 @@ DEFAULT_NL_CSS = """
 .nl-chart{box-sizing:border-box;width:100%;min-width:0;min-height:220px;display:flex;align-items:stretch;justify-content:center;overflow:hidden}
 .nl-chart-svg{display:block;width:100%;height:100%;max-width:100%;min-height:inherit;font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif}
 .nl-chart-gauge{min-height:250px}
+.nl-chart-fixed-height,.nl-chart-fixed-height .nl-chart-svg{min-height:0}
 .nl-chart-sparkline{min-height:0;height:38px;display:block}
 .nl-chart-sparkline .nl-chart-svg{min-height:0;height:100%;width:100%;display:block}
 """

@@ -1494,10 +1494,10 @@ return True,{}
     <!--  2. Replace the JavaScript imports below with one import of prism.js (prism-core.js and prism-autoloader.js are designed for online CDNs like the one currently being used).-->
     <!--  3. Ensure the file paths of imported CSS and JavaScript files are relative from this HTML file.-->
     <!--Guide: https://prismjs.com/#basic-usage-->
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css">
+    <link rel="stylesheet" href="{{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css') }}">
     <!--You can also choose custom themes by changing "prism" above to something like "prism-dark" from https://prismjs.com/index.html-->
-    <script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js"></script>
+    <script src="{{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js') }}"></script>
+    <script src="{{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js') }}"></script>
 
     <!-- Custom Prism language: NodaScript -->
     <script>
@@ -1546,13 +1546,13 @@ return True,{}
         
     <!--Import code-input-->
     <!--The same goes for downloaded versions.-->
-    <script src="https://cdn.jsdelivr.net/gh/WebCoder49/code-input@2.3/code-input.min.js"></script>
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/WebCoder49/code-input@2.3/code-input.min.css">
+    <script src="{{ asset_url('https://cdn.jsdelivr.net/gh/WebCoder49/code-input@2.3/code-input.min.js') }}"></script>
+    <link rel="stylesheet" href="{{ asset_url('https://cdn.jsdelivr.net/gh/WebCoder49/code-input@2.3/code-input.min.css') }}">
     
     <!--Import some code-input plugins-->
     <!--The same goes for downloaded versions.-->
     <!--Plugin files are here: https://github.com/WebCoder49/code-input/tree/main/plugins.-->
-    <script src="https://cdn.jsdelivr.net/gh/WebCoder49/code-input@2.3/plugins/indent.min.js"></script>
+    <script src="{{ asset_url('https://cdn.jsdelivr.net/gh/WebCoder49/code-input@2.3/plugins/indent.min.js') }}"></script>
     
     <!--Register code-input template-->
     <script>

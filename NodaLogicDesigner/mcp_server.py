@@ -1900,7 +1900,7 @@ def mcp_links(config_uid):
     # Public MCP links are always HTTPS.  The app can sit behind an HTTP
     # reverse-proxy internally, so request.url_root may otherwise expose http://.
     public_root = request.url_root.rstrip("/")
-    if public_root.startswith("http://"):
+    if public_root.startswith("http://") and os.environ.get("NODA_SELF_HOSTED") != "1":
         public_root = "https://" + public_root[len("http://"):]
     public.update({
         "token": secret,

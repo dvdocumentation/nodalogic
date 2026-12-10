@@ -9,7 +9,11 @@
       <h2 class="mb-1">{{ _('Demo products') }}</h2>
       <div class="text-muted">{{ _('Choose a ready demo configuration. Products marked as source-available can be installed as editable Designer copies.') }}</div>
     </div>
-    <a class="btn btn-outline-secondary" href="{{ url_for('index', lang=demo_lang) }}#demo"><i class="bi bi-arrow-left"></i> {{ _('Back') }}</a>
+    {% if selected_product %}
+    <a class="btn btn-outline-secondary" href="{{ url_for('demo_products_page', lang=demo_lang) }}">{{ 'Все демонстрационные решения' if demo_lang == 'ru' else 'All demo products' }}</a>
+    {% else %}
+    <a class="btn btn-outline-secondary" href="{{ url_for('public_site.page', lang=demo_lang, slug='demo') if redesigned_landing else url_for('index', lang=demo_lang) + '#demo' }}"><i class="bi bi-arrow-left"></i> {{ _('Back') }}</a>
+    {% endif %}
   </div>
 
   <div class="row g-3">
@@ -39,9 +43,14 @@
                 <span class="badge text-bg-secondary">{{ 'Без доступа к конфигуратору' if demo_lang == 'ru' else 'Runtime only' }}</span>
               </div>
             {% endif %}
+            {% if demo_lang == 'en' and product.demo_language == 'ru' %}
+            <p class="small text-muted mt-3 mb-0">The application interface is in Russian.</p>
+            {% elif demo_lang == 'ru' and product.demo_language == 'en' %}
+            <p class="small text-muted mt-3 mb-0">Интерфейс решения на английском языке.</p>
+            {% endif %}
             <div class="mt-auto pt-4 d-flex gap-2 align-items-center">
               {% if not current_user.is_authenticated %}
-              <a class="btn btn-primary" href="{{ url_for('index', lang=demo_lang, auth='login', next='/demo-products') }}">{{ 'Войти / зарегистрироваться для установки' if demo_lang == 'ru' else 'Sign in / register to install' }}</a>
+              <a class="btn btn-primary" href="{{ url_for('index', lang=demo_lang, auth='login', next='/demo-products', product=selected_product or None) }}{{ '#account' if redesigned_landing else '' }}">{{ 'Войти / зарегистрироваться для установки' if demo_lang == 'ru' else 'Sign in / register to install' }}</a>
               {% elif current_user.can_designer %}
               {% if state == 'installed' %}
               <button class="btn btn-outline-success" type="button" disabled><i class="bi bi-check-circle"></i> {{ 'Установлено' if demo_lang == 'ru' else 'Installed' }}</button>

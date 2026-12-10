@@ -3,6 +3,7 @@
 {% block content %}
 <div class="container mt-4">
     <h1>{{ _('Admin dashboard')}}</h1>
+    <a class="btn btn-outline-primary mb-3" href="{{ url_for('ai_engine.admin') }}">AI-репозиторий</a>
     
    
     <div class="row mb-4">
@@ -41,6 +42,47 @@
     </div>
 
 
+
+    <!-- Generated Solutions diagnostics -->
+    <div class="card mb-4">
+        <div class="card-header d-flex justify-content-between align-items-center">
+            <div>
+                <h5 class="mb-0">Solutions: тестирование и диагностика</h5>
+                <div class="small text-muted">Один ZIP содержит чат, факты, plan.py, промпты, LLM debug, итоговую конфигурацию и релевантный код платформы.</div>
+            </div>
+            <span class="badge bg-secondary">{{ admin_solutions|length }}</span>
+        </div>
+        <div class="card-body">
+            {% if admin_solutions %}
+            <div class="table-responsive">
+                <table class="table table-striped align-middle">
+                    <thead><tr><th>Updated</th><th>User</th><th>Solution</th><th>Stage</th><th>Release</th><th>Actions</th></tr></thead>
+                    <tbody>
+                    {% for solution, solution_user in admin_solutions %}
+                    <tr>
+                        <td style="min-width:145px">{{ solution.updated_at.strftime('%Y-%m-%d %H:%M:%S') if solution.updated_at else '' }}</td>
+                        <td>{{ solution_user.email if solution_user else solution.user_id }}</td>
+                        <td>
+                            <strong>{{ solution.name or solution.template_name or solution.template_key }}</strong>
+                            <div><code class="small">{{ solution.uid }}</code></div>
+                            <div class="small text-muted">{{ solution.delivery_ref or '' }}</div>
+                        </td>
+                        <td><span class="badge bg-primary">{{ solution.status or 'draft' }}</span> <span class="badge bg-secondary">{{ solution.stage or '' }}</span></td>
+                        <td><span class="badge {{ 'bg-success' if solution.release_status == 'unlocked' else 'bg-warning text-dark' }}">{{ solution.release_status or 'locked' }}</span></td>
+                        <td style="min-width:260px">
+                            <a class="btn btn-sm btn-outline-primary" href="{{ url_for('solutions_admin_diagnostics', solution_uid=solution.uid) }}">Диагностический ZIP</a>
+                            <button type="button" class="btn btn-sm btn-outline-secondary solution-issue-key" data-url="{{ url_for('solutions_admin_issue_key', solution_uid=solution.uid) }}">Выдать тестовый ключ</button>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+            <p class="text-muted mb-0">Решения еще не создавались.</p>
+            {% endif %}
+        </div>
+    </div>
 
     <!-- nGenie Code missing feature requests -->
     <div class="card mb-4">
@@ -138,4 +180,21 @@
         </div>
     </div>
 </div>
+<script>
+document.querySelectorAll('.solution-issue-key').forEach(function (button) {
+    button.addEventListener('click', async function () {
+        button.disabled = true;
+        try {
+            const response = await fetch(button.dataset.url, {method: 'POST', headers: {'Accept': 'application/json'}});
+            const data = await response.json();
+            if (!response.ok || data.status !== 'ok') throw new Error(data.message || ('HTTP ' + response.status));
+            window.prompt('Одноразовый ключ. Скопируйте сейчас — открытым он больше нигде не хранится.', data.token || '');
+        } catch (error) {
+            alert(error.message || String(error));
+        } finally {
+            button.disabled = false;
+        }
+    });
+});
+</script>
 {% endblock %}

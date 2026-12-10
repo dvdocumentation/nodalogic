@@ -22,6 +22,7 @@ import os
 import re
 import secrets
 import smtplib
+import ssl
 from email.message import EmailMessage
 import traceback
 import sys
@@ -943,6 +944,10 @@ def register_editor_routes(flask_app, context=None):
             continue
         flask_app.add_url_rule(rule, endpoint, _ngenie_code_guard_view(endpoint, view_func), **opts)
 
+    if os.environ.get("NODA_PUBLIC_SITE_V2") == "1" and os.environ.get("NODA_SELF_HOSTED") != "1":
+        from public_site.integration import install
+        install(flask_app, prices=_landing_product_prices, articles=_landing_articles, language=_landing_language)
+
     if context is not None:
         for name in MOVED_EDITOR_NAMES:
             if name in globals():
@@ -1440,6 +1445,8 @@ def get_s3_text_upload_url():
     content_type = "text/x-python; charset=utf-8"
     object_key = f"uploads/python_scripts/{current_user.id}/{uuid.uuid4().hex}_{filename}"
 
+    if s3 is None:
+        return jsonify(ok=False, error="S3 storage is not configured"), 503
     upload_url = s3.generate_presigned_url(
         ClientMethod="put_object",
         Params={
@@ -1605,6 +1612,8 @@ def _save_python_text_to_s3_via_upload_url(text_value: str, *, filename: str = "
 
     content_type = _s3_text_content_type(filename)
     object_key = f"uploads/python_scripts/{current_user.id}/{uuid.uuid4().hex}_{filename}"
+    if s3 is None:
+        return jsonify(ok=False, error="S3 storage is not configured"), 503
     upload_url = s3.generate_presigned_url(
         ClientMethod="put_object",
         Params={
@@ -1739,6 +1748,8 @@ def delete_s3_text():
 
     deleted = False
     if old_key and old_key != new_key and old_key.startswith(user_prefix):
+        if s3 is None:
+            return jsonify(ok=False, error="S3 storage is not configured"), 503
         s3.delete_object(Bucket=S3_BUCKET, Key=old_key)
         deleted = True
 
@@ -5411,7 +5422,7 @@ def import_config_new():
         # Explicit demo-only initial filling. This is not a generic import
         # side-effect: only .nod files declaring resource_specs_demo_seed opt in.
         # Failure is non-destructive; the user can retry from the module UI.
-        if not is_update and data.get('resource_specs_demo_seed'):
+        if not is_update and data.get('resource_specs_demo_seed') and not current_app.config.get('NODA_SELF_HOSTED'):
             try:
                 from resource_specs.provision import seed_demo_data
                 from client_app import routes as rs_client
@@ -11131,7 +11142,7 @@ def _enforce_web_access_modes():
 
     # Common authenticated pages that do not expose configuration internals.
     if endpoint in {
-        "index", "public_offer", "logout", "choose_mode", "static", "set_language",
+        "index", "public_offer", "logout", "choose_mode", "static", "favicon", "set_language",
         "demo_products_page", "article_page", "article_preview", "article_asset",
         "edit_profile", "update_device_token",
     }:
@@ -11238,7 +11249,8 @@ def update_device_token(device_id):
 @login_required
 def edit_profile():
     if request.method == 'POST':
-        current_user.email = request.form.get('email')
+        if os.environ.get('NODA_SELF_HOSTED') != '1' or current_user.email != ADMIN_LOGIN:
+            current_user.email = request.form.get('email')
         if request.form.get('password'):
             pwd = request.form.get('password')
             current_user.password = generate_password_hash(pwd)
@@ -11290,7 +11302,7 @@ def edit_profile():
 @_routes.route('/admin')
 @login_required
 def admin_dashboard():
-    if current_user.email != ADMIN_LOGIN:  
+    if not _current_user_has_admin_login():
         abort(403)
     
 
@@ -11352,7 +11364,7 @@ def admin_dashboard():
 @login_required
 def admin_user_detail(user_id):
     
-    if current_user.email != ADMIN_LOGIN:
+    if not _current_user_has_admin_login():
         abort(403)
     
     user = db.session.get(User, user_id)
@@ -11382,7 +11394,7 @@ def admin_user_detail(user_id):
 @_routes.route('/admin/user/<int:user_id>/toggle-active', methods=['POST'])
 @login_required
 def admin_toggle_user_active(user_id):
-    if current_user.email != ADMIN_LOGIN:
+    if not _current_user_has_admin_login():
         abort(403)
     
     user = db.session.get(User, user_id)
@@ -11396,7 +11408,7 @@ def admin_toggle_user_active(user_id):
 @_routes.route('/choose-mode')
 @login_required
 def choose_mode():
-    return render_template('choose_mode.html')
+    return render_template('choose_mode.html', show_ai_repository=_current_user_has_admin_login())
 
 
 def _materialize_profile_templates_for_config(config):
@@ -12589,11 +12601,11 @@ def _inject_article_chrome(raw_html: str, *, lang: str, slug: str, meta: dict, c
         '</div>'
     )
     html = str(raw_html or '')
-    css_tag = f'<link rel="stylesheet" href="{html_escape(stylesheet_url)}">'
+    head_tags = render_template('favicon.html') + f'<link rel="stylesheet" href="{html_escape(stylesheet_url)}">'
     if re.search(r'</head\s*>', html, flags=re.I):
-        html = re.sub(r'</head\s*>', lambda _m: css_tag + '</head>', html, count=1, flags=re.I)
+        html = re.sub(r'</head\s*>', lambda _m: head_tags + '</head>', html, count=1, flags=re.I)
     else:
-        html = css_tag + html
+        html = head_tags + html
     if re.search(r'<body[^>]*>', html, flags=re.I):
         html = re.sub(r'(<body[^>]*>)', lambda m: m.group(1) + topbar, html, count=1, flags=re.I)
     else:
@@ -12823,7 +12835,7 @@ def _load_password_reset_user(token: str):
 
 
 def _send_password_reset_email(*, recipient: str, reset_url: str, lang: str) -> None:
-    """Send a password-reset link through the same SMTP relay as landing feedback."""
+    """Send a password-reset link through the configured recovery relay."""
     host = str(os.getenv('NODALOGIC_CONTACT_SMTP_HOST') or 'smtp.beget.com').strip()
     try:
         port = int(str(os.getenv('NODALOGIC_CONTACT_SMTP_PORT') or '465').strip())
@@ -12948,25 +12960,13 @@ def reset_password(token: str):
 
 
 def _send_landing_contact_email(*, name: str, email: str, company: str, message: str) -> None:
-    """Send landing-page feedback through a configurable SMTP relay.
-
-    No mail credentials are stored in the repository. Configure at least
-    NODALOGIC_CONTACT_SMTP_HOST. Authentication is optional for trusted/local
-    relays; when it is required, also set USERNAME/PASSWORD.
-    """
-    host = str(os.getenv('NODALOGIC_CONTACT_SMTP_HOST') or 'smtp.beget.com').strip()
-
-    try:
-        port = int(str(os.getenv('NODALOGIC_CONTACT_SMTP_PORT') or '465').strip())
-    except Exception:
-        port = 465
-
-    username = str(os.getenv('NODALOGIC_CONTACT_SMTP_USERNAME') or 'site@nmaker.pw').strip()
-    password = str(os.getenv('NODALOGIC_CONTACT_SMTP_PASSWORD') or 'Ferret_2016')
-    recipient = str(os.getenv('NODALOGIC_CONTACT_TO') or 'dv1555@hotmail.com').strip()
-    sender = str(os.getenv('NODALOGIC_CONTACT_SMTP_FROM') or username or recipient).strip()
-    use_ssl = str(os.getenv('NODALOGIC_CONTACT_SMTP_SSL') or '1').strip().lower() in {'1', 'true', 'yes', 'on'}
-    use_starttls = str(os.getenv('NODALOGIC_CONTACT_SMTP_STARTTLS') or '0').strip().lower() in {'1', 'true', 'yes', 'on'}
+    """Send landing-page feedback through NotiSend's authenticated SMTP relay."""
+    username = (os.getenv('NODALOGIC_CONTACT_NOTISEND_USERNAME') or '').strip()
+    api_key = (os.getenv('NODALOGIC_CONTACT_NOTISEND_API_KEY') or '').strip()
+    sender = (os.getenv('NODALOGIC_CONTACT_NOTISEND_FROM') or 'site@nmaker.pw').strip()
+    recipient = (os.getenv('NODALOGIC_CONTACT_TO') or 'dv1555@hotmail.com').strip()
+    if not username or not api_key:
+        raise RuntimeError('NotiSend SMTP credentials are not configured')
 
     mail = EmailMessage()
     mail['Subject'] = f'NodaLogic website: {name or email}'
@@ -12981,12 +12981,8 @@ def _send_landing_contact_email(*, name: str, email: str, company: str, message:
         f'{message}\n'
     )
 
-    smtp_cls = smtplib.SMTP_SSL if use_ssl else smtplib.SMTP
-    with smtp_cls(host, port, timeout=20) as smtp:
-        if not use_ssl and use_starttls:
-            smtp.starttls()
-        if username:
-            smtp.login(username, password)
+    with smtplib.SMTP_SSL('smtp.msndr.net', 465, timeout=20, context=ssl.create_default_context()) as smtp:
+        smtp.login(username, api_key)
         smtp.send_message(mail)
 
 
@@ -13001,7 +12997,12 @@ def index():
     auth_tab = 'register' if request.args.get('auth') == 'register' else 'login'
     # Only the public catalog is an allowed post-auth return target.
     return_to_demo = request.values.get('next') == '/demo-products'
+    demo_product = (request.values.get('product') or '').strip() if return_to_demo else ''
+    demo_return_url = url_for('demo_products_page', lang=landing_lang, product=demo_product or None) if return_to_demo else None
     contact_values = {}
+    use_public_landing = 'public_site' in current_app.blueprints and 'legacy' not in request.args
+    contact_url = (url_for('public_site.page', lang=landing_lang, slug='') if use_public_landing
+                   else url_for('index', lang=landing_lang, legacy=1 if 'legacy' in request.args else None)) + '#contact'
 
     if request.method == 'POST':
         form_type = request.form.get('form_type')
@@ -13015,12 +13016,14 @@ def index():
 
             if user and check_password_hash(user.password, password):
                 login_user(user)
-                return redirect(url_for('demo_products_page', lang=landing_lang) if return_to_demo else url_for('choose_mode'))
+                return redirect(demo_return_url or url_for('choose_mode'))
             flash('Invalid email or password' if landing_lang == 'en' else 'Неверный email или пароль', 'error')
             open_auth = True
             auth_tab = 'login'
 
         elif form_type == 'register':
+            if os.environ.get('NODA_SELF_HOSTED') == '1':
+                abort(403)
             email = request.form.get('email')
             password = request.form.get('password')
 
@@ -13042,12 +13045,12 @@ def index():
                 db.session.add(new_user)
                 db.session.commit()
                 login_user(new_user)
-                return redirect(url_for('demo_products_page', lang=landing_lang) if return_to_demo else url_for('choose_mode'))
+                return redirect(demo_return_url or url_for('choose_mode'))
 
         elif form_type == 'contact':
             # Honeypot: bots tend to fill this field; real users never see it.
             if request.form.get('website'):
-                return redirect(url_for('index', lang=landing_lang) + '#contact')
+                return redirect(contact_url)
 
             name = _clean_contact_header(request.form.get('name'), 120)
             email = _clean_contact_header(request.form.get('email'), 180)
@@ -13079,24 +13082,46 @@ def index():
                         else 'Сообщение отправлено. Спасибо — мы свяжемся с вами.',
                         'success',
                     )
-                    return redirect(url_for('index', lang=landing_lang) + '#contact')
+                    return redirect(contact_url)
                 except Exception as exc:
-                    current_app.logger.warning('Landing contact email failed: %s', exc)
+                    current_app.logger.warning('Landing contact email via NotiSend failed (%s)', type(exc).__name__)
                     flash(
                         'Could not send the form right now. Please write directly to dv1555@hotmail.com.' if landing_lang == 'en'
                         else 'Сейчас не удалось отправить форму. Напишите напрямую на dv1555@hotmail.com.',
                         'warning',
                     )
 
+    if use_public_landing:
+        from public_site import render_page
+        response = current_app.make_response(render_page(
+            landing_lang, '', open_auth=open_auth, auth_tab=auth_tab,
+            return_to_demo=return_to_demo, demo_product=demo_product,
+            contact_values=contact_values,
+        ))
+        response.headers['X-Robots-Tag'] = 'noindex, follow'
+        return response
+
     return render_template(
         'index.html',
         landing_lang=landing_lang,
         open_auth=open_auth,
         auth_tab=auth_tab,
+        return_to_demo=return_to_demo,
+        demo_product=demo_product,
         contact_values=contact_values,
         landing_authenticated=bool(current_user.is_authenticated),
         landing_prices=_landing_product_prices(landing_lang),
         landing_articles=_landing_articles(landing_lang),
+        self_hosted_links=[
+            (name, url)
+            for name, key in (
+                (('Docker Quick Start' if landing_lang == 'en' else 'Запуск через Docker'), 'NODA_DOCKER_QUICK_START_URL'),
+                (('Download' if landing_lang == 'en' else 'Скачать поставку'), 'NODA_DOCKER_DOWNLOAD_URL'),
+                (('Container image' if landing_lang == 'en' else 'Образ контейнера'), 'NODA_DOCKER_IMAGE_URL'),
+                (('Try Live Demo' if landing_lang == 'en' else 'Открыть демо'), 'NODA_TRY_DEMO_URL'),
+            )
+            if (url := os.environ.get(key, '')).startswith('https://') and urlparse(url).hostname
+        ],
         current_year=datetime.now(timezone.utc).year,
     )
 
@@ -13660,14 +13685,18 @@ def _normalize_demo_language(value):
 @_routes.route('/demo-products')
 def demo_products_page():
     demo_lang = _landing_language()
+    product_uid = (request.args.get('product') or '').strip()
+    language_filter = sa.or_(Configuration.demo_language == demo_lang,
+                             Configuration.demo_language == '', Configuration.demo_language.is_(None))
     products = db.session.execute(
         select(Configuration).where(
             Configuration.demo_product == True,
-            sa.or_(Configuration.demo_language == demo_lang,
-                   Configuration.demo_language == '', Configuration.demo_language.is_(None)),
+            Configuration.uid == product_uid if product_uid else language_filter,
             sa.or_(Configuration.is_system == False, Configuration.is_system.is_(None)),
         ).order_by(Configuration.name, Configuration.version)
     ).scalars().all()
+    if product_uid and not products:
+        abort(404)
     from client_app import models as client_models
     installed_config_uids = {
         str(value) for value in client_models.db.session.execute(
@@ -13699,6 +13728,8 @@ def demo_products_page():
         products=products,
         demo_lang=demo_lang,
         demo_states=demo_states,
+        selected_product=product_uid,
+        redesigned_landing='public_site' in current_app.blueprints,
     )
 
 
@@ -14267,7 +14298,9 @@ def contracts_qr(contract_uid):
     buf = BytesIO()
     img.save(buf, format='PNG')
     buf.seek(0)
-    return send_file(buf, mimetype='image/png', download_name=f'contract-{contract.uid}.png')
+    response = send_file(buf, mimetype='image/png', download_name=f'contract-{contract.uid}.png', max_age=0)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 def utility_processor():

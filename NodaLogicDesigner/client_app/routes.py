@@ -224,7 +224,9 @@ def _cover_with_tags(html: str, data: Optional[Dict[str, Any]], enabled: bool = 
 def _tag_ids(data: Optional[Dict[str, Any]]) -> List[str]:
     return [str(t.get('id') or '') for t in _normalize_node_tags(data) if str(t.get('id') or '')]
 
-import __main__ as main
+import __main__
+
+main = sys.modules.get("app") or __main__
 
 
 # client_bp is registered by server/app.py as url_prefix="/client"
@@ -796,8 +798,7 @@ def _client_db_section_form_ref(repo: Optional[models.Repo], section_code: str, 
     if repo is None or not getattr(repo, "config_uid", None):
         return ""
     try:
-        import __main__ as main
-        Configuration = main.Configuration
+        Configuration = _client_root_app_module().Configuration
         cfg_obj = models.db.session.execute(
             select(Configuration).where(Configuration.uid == str(repo.config_uid))
         ).scalar_one_or_none()
@@ -2257,7 +2258,7 @@ def _client_ngenie_enabled() -> bool:
 
 
 def _client_root_app_module():
-    return sys.modules.get("app") or main
+    return sys.modules.get("app") or __main__
 
 
 def _client_runtime_system_user_payload() -> Dict[str, Any]:
@@ -4264,8 +4265,7 @@ def _load_server_node_class(config_uid: str, class_name: str):
         else:
             cfg = db_cfg
             if cfg is None:
-                import __main__ as main
-                Configuration = main.Configuration
+                Configuration = _client_root_app_module().Configuration
                 cfg = models.db.session.execute(
                     select(Configuration).where(Configuration.uid == config_uid)
                 ).scalar_one_or_none()
@@ -4338,6 +4338,7 @@ def _section_menu_tree(sections):
 
 def build_global_sections(repos: List[models.Repo], db) -> List[Dict[str, Any]]:
     seen: Dict[str, Dict[str, Any]] = {}
+    parsed_by_repo: Dict[int, Dict[str, Any]] = {}
 
     state = _client_extension_load_state()
 
@@ -4345,6 +4346,7 @@ def build_global_sections(repos: List[models.Repo], db) -> List[Dict[str, Any]]:
         parsed = get_parsed_config(r, db)
         if not parsed:
             continue
+        parsed_by_repo[int(r.id)] = parsed
         cfg = parsed["cfg"]
         classes = [c for c in (cfg.get("classes") or []) if not bool(c.get("hidden")) and not _is_print_form_class_type(c)]
         section_codes_with_classes = {
@@ -4408,7 +4410,7 @@ def build_global_sections(repos: List[models.Repo], db) -> List[Dict[str, Any]]:
     # before metadata was saved by a web client. Preserve such sections too.
     configured_names = {}
     for r in repos:
-        parsed = get_parsed_config(r, db) or {}
+        parsed = parsed_by_repo.get(int(r.id)) or {}
         for sec in normalize_sections(parsed.get("cfg") or {}):
             configured_names[str(sec.get("code") or "")] = sec
     for obj in _client_extension_raw_rows():
@@ -5736,23 +5738,51 @@ def _ngenie_extract_json_object(text: Any) -> Dict[str, Any]:
     return {}
 
 
-def _ngenie_call_deepseek(messages: List[Dict[str, str]]) -> Dict[str, Any]:
-    """Call the shared provider from root credentials.json.
+def _ngenie_selected_provider(f):
+    """Resolve once per ordinary nGenie HTTP request, never globally."""
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        from ai_engine.settings import resolve_choice
+        body = request.get_json(silent=True) or {}
+        try:
+            if not isinstance(body, dict): raise ValueError("Invalid request")
+            g.ngenie_provider = resolve_choice(body.get("ai_provider"))
+        except (ValueError, OSError) as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        try:
+            return f(*args, **kwargs)
+        finally:
+            g.pop("ngenie_provider", None)
+    return decorated
 
-    Previously this path ignored credentials.json and always used the key from
-    app.py plus api.deepseek.com.  That made timer/banner nGenie calls differ
-    from nGenie Code and caused the reported TLS EOF failure.
-    """
-    data = _shared_chat_completion(
-        messages,
-        require_json=True,
-        temperature=0.15,
-        max_tokens=8000,
-    )
+
+@client_bp.get("/api/ngenie/providers")
+@_ngenie_api_auth_required
+def api_ngenie_providers():
+    from ai_engine.settings import provider_options
+    return jsonify(ok=True, **provider_options())
+
+
+def _ngenie_compact_active():
+    from .ngenie_context_profile import compact_enabled
+    return has_request_context() and compact_enabled(g)
+
+
+def _ngenie_call_deepseek(messages: List[Dict[str, str]]) -> Dict[str, Any]:
+    selection = getattr(g, "ngenie_provider", None) if has_request_context() else None
+    if selection and selection["provider"] == "litertlm":
+        from ai_engine.inference import chat_completion
+        data = chat_completion(messages, require_json=True, max_tokens=8000, selection=selection)
+    else:
+        data = _shared_chat_completion(messages, require_json=True, temperature=0.15,
+                                       max_tokens=8000, model_override=selection["remote_model"] if selection else None)
     content = _shared_message_content(data)
     parsed = _ngenie_extract_json_object(content)
     if not parsed:
         parsed = {"reply": content or "LLM provider returned an empty answer", "operations": []}
+    if selection and selection["provider"] == "litertlm":
+        from .ngenie_context_profile import reject_code
+        reject_code(parsed)
     return parsed
 
 
@@ -5838,6 +5868,9 @@ def _ngenie_select_skill_ids(user_message: str, ctx: Dict[str, Any], force_skill
         reason = str(answer.get("reason") or answer.get("reply") or "").strip()
         return selected, reason
     except Exception as e:
+        from ai_engine.inference import ContextBudgetError
+        if isinstance(e, ContextBudgetError):
+            raise
         traceback.print_exc()
         return [], f"skill selection failed: {e}"
 
@@ -5883,7 +5916,7 @@ def _ngenie_system_prompt() -> str:
   "operation_handler_code": ""
 }
 
-Запрещено придумывать классы/поля/индексы. Используй только контекст NodaLogic и инструкции выбранных навыков.
+Запрещено придумывать классы/поля/индексы. Используй только контекст NodaLogic и инструкции выбранных навыков. Не запрашивай текстовое подтверждение перед записью. Если данных достаточно, сразу формируй операции: приложение управляет подтверждением. Уточняй только действительно недостающие данные.
 """.strip()
 
 
@@ -6496,6 +6529,9 @@ def _ngenie_normalize_conversation_history(raw: Any, current_message: str = "") 
 
 
 def _ngenie_build_messages(user_message: str, config_uid: str, node_context: Optional[Dict[str, Any]] = None, allow_catalog_create: bool = False, clarification_response: Optional[Dict[str, Any]] = None, scope: str = "", selected_skill_ids: Any = None, attachments: Any = None, conversation_history: Any = None, conversation_artifact: Any = None) -> List[Dict[str, str]]:
+    if _ngenie_compact_active():
+        from .ngenie_context_profile import messages
+        return messages(sys.modules[__name__], user_message, config_uid, node_context, allow_catalog_create, clarification_response, scope, attachments, conversation_history or getattr(g, "ngenie_mobile_history", []))
     direct_scope = str(scope or "").strip().lower() == "direct"
     classes, _lookup = _ngenie_collect_context(
         config_uid,
@@ -7025,6 +7061,9 @@ def _ngenie_build_resolve_messages(
     mode: str = "resolve_requests",
     attachments: Any = None,
 ) -> List[Dict[str, str]]:
+    if _ngenie_compact_active():
+        from .ngenie_context_profile import followup
+        return followup(sys.modules[__name__], user_message, config_uid, node_context, allow_catalog_create, initial_answer, resolve_groups, 'Кандидаты уже найдены. Выбери UID или запроси уточнение. Не повторяй resolve_requests. Если ни одного, не создавай документ с пустой ссылкой.')
     classes, _lookup = _ngenie_collect_context(config_uid, include_samples=False)
     ctx = {
         "selected_config_uid": config_uid or "",
@@ -7057,7 +7096,7 @@ def _ngenie_build_resolve_messages(
 2. Если нужно добавить строку документа, верни append_table_rows с выбранным UID в поле строки и количеством/другими данными из исходного запроса.
 3. Если выбрать нельзя или вариантов несколько по смыслу, верни clarification_requests с candidates, содержащими UID этих вариантов.
 4. Не возвращай resolve_requests повторно на этом шаге.
-5. Если кандидатов нет и allow_catalog_create=false, не создавай справочник, а сообщи что объект не найден.
+5. Если кандидатов нет, создание разрешено только при allow_catalog_create=true и явном запросе пользователя или явном правиле конфигурации/класса для данной ситуации. Иначе сообщи, что объект не найден. Для создания ссылки явно передай query/create_data, не строку.
 6. Если scope=node_form, не создавай HTML-отчёты/проекции.
 Отвечай строго JSON-объектом по основной схеме nGenie.
 """.strip()
@@ -7101,6 +7140,7 @@ def _ngenie_resolve_candidate_requests_with_llm(
             answer.setdefault("_resolve_candidates", groups)
             return answer
     except Exception:
+        if _ngenie_compact_active(): raise
         traceback.print_exc()
     return None
 
@@ -7993,7 +8033,20 @@ def _ngenie_prepare_clarifications(raw_requests: Any, config_uid: str, lookup: D
                 obj = _ngenie_candidate_payload(cand_repo, cand_cls, internal_id, score=float(c.get("score") or 0.0), request_obj=req, explicit_note=note)
                 if obj:
                     candidates.append(obj)
-        if repo and cls_cfg and not candidates:
+        explicit_index = str(req.get("index_name") or "").strip() if _ngenie_compact_active() else ""
+        if repo and cls_cfg and not candidates and explicit_index:
+            indexes = cls_cfg.get("indexes") or cls_cfg.get("indexes_json") or []
+            if isinstance(indexes, str): indexes = json.loads(indexes)
+            if not any(isinstance(i, dict) and i.get("name") == explicit_index for i in indexes):
+                raise ValueError("Неизвестный индекс: " + explicit_index)
+            cap = max(1, min(int(max_candidates), 12))
+            rows = _fetch_nodes_for_class(repo, config_uid=repo.config_uid, class_name=cls_name, q="", limit=cap, index_name=explicit_index, index_value=query)
+            for row in rows or []:
+                internal_id = _ngenie_get_internal_id_from_row(row)
+                if internal_id:
+                    obj = _ngenie_candidate_payload(repo, cls_name, internal_id)
+                    if obj: candidates.append(obj)
+        if repo and cls_cfg and not candidates and not explicit_index:
             try:
                 candidates = _ngenie_find_candidate_nodes(repo, cls_cfg, cls_name, query, max_candidates=max_candidates, min_score=float(min_score or 0.0), literal_query=literal_query)
             except Exception:
@@ -8315,7 +8368,7 @@ def _ngenie_resolve_node_reference(
     if found:
         return True, found, _ngenie_node_ref_view(target_repo, found, default=query_text), []
 
-    if _ngenie_may_create_class(target_name, target_cfg, lookup, allow_catalog_create):
+    if create_data and _ngenie_may_create_class(target_name, target_cfg, lookup, allow_catalog_create):
         data_to_create = {
             str(k): v for k, v in dict(create_data or {}).items()
             if str(k) not in {"_id", "_class", "_created_date", "_last_change_date"}
@@ -8327,7 +8380,7 @@ def _ngenie_resolve_node_reference(
         view = _ngenie_node_ref_view(target_repo, created_uid, default=query_text)
         return True, created_uid, view, [f"Создан {_ngenie_role_label(_ngenie_class_role(target_cfg))} {target_name}: {view or query_text}"]
 
-    return True, None, "", [f"Не найден справочник {target_name}: {query_text}. Создание справочников выключено."]
+    return True, None, "", [f"Не найден справочник {target_name}: {query_text}. Нет явных данных для создания или создание запрещено."]
 
 
 def _ngenie_resolve_inline_row_refs(
@@ -9400,12 +9453,152 @@ def ngenie_page():
     )
 
 
+# Web approval is a server-owned, one-time plan, not an instruction to the LLM.
+# Store it in the existing per-user client SQLite bind so it also works across WSGI workers.
+def _ngenie_confirm_changes() -> bool:
+    return str(_get_setting("ngenie_confirm_changes", "1")).lower() not in ("0", "false", "no", "off")
+
+
+def _ngenie_operation_preview(ops, config_uid, node_context, attachments=None):
+    from flask_babel import get_locale
+    ru = str(get_locale()).lower().startswith('ru')
+    def tr(a,b): return a if ru else b
+    _, lookup = _ngenie_collect_context(config_uid, include_samples=False)
+    node_context = node_context or {}
+    result=[]
+    def show_value(repo, value, field):
+        if isinstance(value, bool): return tr('Да','Yes') if value else tr('Нет','No')
+        if isinstance(value, dict):
+            if value.get('create_data') is not None:
+                return tr('Создать связанный объект: ','Create linked object: ') + '; '.join(str(v) for v in value['create_data'].values() if isinstance(v,(str,int,float)) and not str(v).startswith('data:')) if isinstance(value['create_data'],dict) else tr('Создать связанный объект','Create linked object')
+            for k in ('uid','node_uid','id','query','name','title'):
+                if value.get(k): return show_value(repo,value[k],field)
+            return tr('Поля объекта: ','Object fields: ')+str(len(value))
+        if isinstance(value,list): return tr('Элементов: ','Items: ')+str(len(value))
+        if isinstance(value,str):
+            if value.startswith('data:'): return tr('Вложение','Attachment')
+            if field.get('kind') in ('node','childnode') and '$' in value and repo:
+                title=_ngenie_node_ref_view(repo,value)
+                return title if title!=value else tr('Ссылка (название недоступно)','Reference (title unavailable)')
+        return str(value if value is not None else '')
+    def choices_for(cfg):
+        result={}
+        def walk(v):
+            if isinstance(v,list):
+                for el in v: walk(el)
+            elif isinstance(v,dict):
+                if v.get('id') and isinstance(v.get('dataset'),list):
+                    result[v['id']]={str(r['_id']):r['_view'] for r in v['dataset'] if isinstance(r,dict) and '_id' in r and '_view' in r}
+                for el in v.values(): walk(el)
+        for k in ('init_screen_layout_web','init_screen_layout'):
+            v=cfg.get(k)
+            try: walk(json.loads(v) if isinstance(v,str) else v)
+            except (TypeError,ValueError): pass
+        return result
+    def details(repo,cfg,data):
+        if not isinstance(data,dict):return []
+        schema=_ngenie_parse_data_structure(cfg.get('data_structure') or '')
+        fields={f['name']:f for f in schema.get('fields',[])}; tables={t['name']:t for t in schema.get('tables',[])}
+        choices=choices_for(cfg); out=[]
+        for key,value in data.items():
+            if str(key).startswith('_'):continue
+            f=fields.get(key,{})
+            if key in tables and isinstance(value,list):
+                td=tables[key]; out.append(str(td.get('label') or key)+': '+str(len(value)))
+                child=td.get('row_class'); child_cfg=lookup.get((config_uid,child),(None,{}))[1] if child else {}
+                rowfields={f['name']:f for f in (_ngenie_parse_data_structure(child_cfg.get('data_structure') or '').get('fields',[]) if child_cfg else td.get('fields',[]))}
+                for i,row in enumerate(value,1):
+                    if isinstance(row,dict):out.append(str(i)+'. '+'; '.join(str(rowfields.get(k,{}).get('label') or k)+': '+show_value(repo,v,rowfields.get(k,{})) for k,v in row.items() if not k.startswith('_')))
+            else:
+                shown=choices.get(key,{}).get(str(value),value)
+                out.append(str(f.get('label') or key)+': '+show_value(repo,shown,f))
+        return out
+    for op in ops:
+        if not isinstance(op,dict):continue
+        tool=str(op.get('tool') or op.get('action') or '')
+        if tool in ('','none'):continue
+        cls=str(op.get('class_name') or op.get('class') or node_context.get('class_name') or '')
+        cu=str(op.get('config_uid') or config_uid)
+        repo,cfg,cls_name=_ngenie_find_class(cu,cls,lookup);cfg=cfg or {}
+        label=cfg.get('display_name') or cls or tr('Текущий объект','Current object')
+        if tool in ('bulk_update_nodes','update_nodes','bulkUpdateNodes'):
+            for item in (op.get('updates') or op.get('items') or [])[:1000]:
+                if not isinstance(item,dict):continue
+                uid=item.get('uid') or item.get('node_uid') or item.get('nodeUid') or item.get('_id') or item.get('id') or ''
+                if uid and '$' not in str(uid) and cls: uid=cls+'$'+str(uid)
+                title=_ngenie_node_ref_view(repo,uid) if repo and uid else ''
+                result.append({'title':tr('Изменить','Update')+' — '+label+(': '+title if title and title!=uid else ''),'details':'\n'.join(details(repo,cfg,item.get('data') or item.get('patch') or {}))})
+            # Some legacy bulk operations use filters/other structures. Do not silently hide them.
+            if not (op.get('updates') or op.get('items')):result.append({'title':tr('Групповое изменение','Bulk update')+' — '+label,'details':tr('Точный перечень определяется сервером при исполнении.','Exact set is resolved by the server at execution.')})
+            continue
+        verb={'create_node':tr('Создать','Create'),'update_current_node':tr('Изменить','Update'),'append_table_rows':tr('Добавить строки','Append rows'),'attach_files':tr('Прикрепить файлы','Attach files'),'attachFiles':tr('Прикрепить файлы','Attach files'),'add_files':tr('Прикрепить файлы','Attach files'),'addFiles':tr('Прикрепить файлы','Attach files')}.get(tool,tr('Операция','Operation'))
+        lines=details(repo,cfg,op.get('data') or {})
+        if isinstance(op.get('rows'),list):lines.extend(details(repo,cfg,{op.get('field') or 'rows':op['rows']}))
+        files=op.get('attachments') or (attachments if op.get('attach_files') or tool in ('attach_files','attachFiles','add_files','addFiles') else []) or []
+        if files:lines.append(tr('Вложения: ','Attachments: ')+', '.join(_ngenie_attachment_display_name(f) for f in files if isinstance(f,dict)))
+        if tool!='create_node' and repo:
+            uid=op.get('uid') or op.get('node_uid') or node_context.get('node_id') or node_context.get('id')
+            if uid:
+                if '$' not in str(uid) and cls: uid=cls+'$'+str(uid)
+                title=_ngenie_node_ref_view(repo,uid)
+                if title and title!=uid: label+=': '+title
+        result.append({'title':verb+' — '+label,'details':'\n'.join(lines)})
+    return result
+
+
+def _ngenie_pending_approval(ops,config_uid,node_context,allow_catalog_create,attachments):
+    now=int(time.time()); expires=now+600
+    key='ngenie_plan_%010d_%s'%(expires,uuid.uuid4().hex)
+    rows=_ngenie_operation_preview(ops,config_uid,node_context,attachments)
+    if not rows: raise ValueError('No reviewable operations')
+    # No prompt, raw model output or generated code is stored. The operation plan
+    # is the exact server-generated payload that will be passed to the executor.
+    raw=json.dumps({'config_uid':config_uid,'node_context':node_context,'operations':ops,'allow':allow_catalog_create,'attachments':attachments},ensure_ascii=False,default=str)
+    if len(raw.encode('utf-8'))>4*1024*1024: raise ValueError('Plan too large')
+    q=models.ClientSetting.query.filter_by(user_id=current_user.id)
+    q.filter(models.ClientSetting.key.startswith('ngenie_plan_',autoescape=True),models.ClientSetting.key<'ngenie_plan_%010d_'%now).delete(synchronize_session=False)
+    models.db.session.add(models.ClientSetting(user_id=current_user.id,key=key,value=raw))
+    models.db.session.commit()
+    return jsonify(ok=True,confirmation={'token':key,'rows':rows})
+
+
+def _ngenie_finish_approval(j):
+    key=str(j.get('approval_token') or '')
+    m=re.fullmatch(r'ngenie_plan_(\d{10})_[0-9a-f]{32}',key)
+    if not m or int(m.group(1))<int(time.time()):return jsonify(ok=False,error='Confirmation expired'),409
+    q=models.ClientSetting.query.filter_by(user_id=current_user.id,key=key)
+    row=q.first()
+    if row is None:return jsonify(ok=False,error='Confirmation expired or already used'),409
+    raw=row.value; plan=json.loads(raw); config_uid=plan['config_uid']
+    if config_uid!=str(j.get('config_uid') or ''):return jsonify(ok=False,error='Context changed'),409
+    # Compare-and-delete is atomic, before applying. Repeated/concurrent OK cannot
+    # execute a second time. Repositories/ACL are checked again by the executor.
+    if q.filter(models.ClientSetting.value==raw).delete(synchronize_session=False)!=1:
+        models.db.session.rollback();return jsonify(ok=False,error='Confirmation already used'),409
+    models.db.session.commit()
+    from flask_babel import get_locale
+    ru=str(get_locale()).lower().startswith('ru')
+    if j.get('approval_accept') is not True:return jsonify(ok=True,reply='Изменения отменены.' if ru else 'Changes cancelled.')
+    if not models.Repo.query.filter_by(user_id=current_user.id,config_uid=config_uid).first():return jsonify(ok=False,error='Configuration not found'),404
+    ctx=plan.get('node_context'); result=_ngenie_execute_operations(plan['operations'],config_uid,ctx,allow_catalog_create=bool(plan.get('allow')),attachments=plan.get('attachments'))
+    layout='';data=result.get('node_data')
+    if isinstance(ctx,dict) and isinstance(data,dict):
+        repo=models.Repo.query.filter_by(user_id=current_user.id,config_uid=config_uid).first()
+        layout=_ngenie_render_node_layout(repo,str(ctx.get('class_name') or ''),str(ctx.get('node_id') or ctx.get('id') or ''),data)
+    return jsonify(ok=True,reply='\n'.join(result.get('notes') or []) or ('Готово.' if ru else 'Done.'),created_objects=result.get('objects') or [],node_data=data,layout_html=layout)
+
+
 @client_bp.route("/api/ngenie/chat", methods=["POST"])
 @login_required
+@_ngenie_selected_provider
 def api_ngenie_chat():
     if not _client_ngenie_enabled():
         return jsonify({"ok": False, "error": "nGenie is disabled in web client settings"}), 403
     j = request.get_json(force=True) or {}
+    if j.get('approval_token'):
+        try: return _ngenie_finish_approval(j)
+        except Exception as exc:
+            traceback.print_exc(); return jsonify(ok=False,error=str(exc)),500
     message = str(j.get("message") or "").strip()
     config_uid = str(j.get("config_uid") or "").strip()
     node_context = j.get("node_context") if isinstance(j.get("node_context"), dict) else None
@@ -9423,9 +9616,13 @@ def api_ngenie_chat():
         merged_artifact = dict(cached_artifact)
         merged_artifact.update({k: v for k, v in conversation_artifact.items() if str(v or "").strip()})
         conversation_artifact = merged_artifact
+    if _ngenie_compact_active():
+        conversation_artifact = {}
     is_node_form_scope = scope == "node_form"
     if not message:
         return jsonify({"ok": False, "error": "empty message"}), 400
+    if not config_uid:
+        return jsonify(ok=False, error="Выберите одну конфигурацию"), 400
     if config_uid and not models.Repo.query.filter_by(user_id=current_user.id, config_uid=config_uid).first():
         return jsonify({"ok": False, "error": "configuration not found"}), 404
     try:
@@ -9442,7 +9639,7 @@ def api_ngenie_chat():
             conversation_history=conversation_history,
             conversation_artifact=conversation_artifact,
         )
-        requests_projection_parameters = _ngenie_message_requests_projection_parameters(
+        requests_projection_parameters = not _ngenie_compact_active() and _ngenie_message_requests_projection_parameters(
             message, conversation_artifact
         )
         prior_artifact = _ngenie_normalize_conversation_artifact(conversation_artifact)
@@ -9456,9 +9653,8 @@ def api_ngenie_chat():
                 message, config_uid, prior_artifact
             )
         answer = bridge_answer or _ngenie_call_deepseek(chat_messages)
-        answer = _ngenie_repair_report_misroute(
-            chat_messages, answer, message, conversation_history, conversation_artifact
-        )
+        if not _ngenie_compact_active():
+            answer = _ngenie_repair_report_misroute(chat_messages, answer, message, conversation_history, conversation_artifact)
         if not isinstance(answer, dict):
             answer = {}
 
@@ -9500,8 +9696,9 @@ def api_ngenie_chat():
             for key, value in defaults.items():
                 answer[key] = value
         if not clarification_response:
-            answer = _ngenie_repair_missing_table_operation(chat_messages, answer, message, config_uid, node_context, scope)
-            answer = _ngenie_repair_bulk_data_confirmation(chat_messages, answer, message, config_uid)
+            if not _ngenie_compact_active():
+                answer = _ngenie_repair_missing_table_operation(chat_messages, answer, message, config_uid, node_context, scope)
+                answer = _ngenie_repair_bulk_data_confirmation(chat_messages, answer, message, config_uid)
             data_final = _ngenie_finalize_data_requests_with_llm(
                 message,
                 config_uid,
@@ -9683,7 +9880,10 @@ def api_ngenie_chat():
                 "raw": answer if bool(j.get("debug")) else None,
             })
 
-        exec_result = _ngenie_execute_operations(answer.get("operations") or [], config_uid, node_context, allow_catalog_create=allow_catalog_create, attachments=attachments)
+        operations=answer.get("operations") or []
+        if _ngenie_confirm_changes() and any(isinstance(op,dict) and str(op.get('tool') or op.get('action') or '') not in ('','none') for op in operations):
+            return _ngenie_pending_approval(operations,config_uid,node_context,allow_catalog_create,attachments)
+        exec_result = _ngenie_execute_operations(operations, config_uid, node_context, allow_catalog_create=allow_catalog_create, attachments=attachments)
         notes = exec_result.get("notes") or []
 
         layout_html = ""
@@ -9790,6 +9990,9 @@ def api_ngenie_chat():
             "raw": answer if bool(j.get("debug")) else None,
         })
     except Exception as exc:
+        from ai_engine.inference import ContextBudgetError
+        if isinstance(exc, ContextBudgetError):
+            return jsonify({"ok": False, "error": str(exc), "error_code": "local_context_limit"}), 422
         traceback.print_exc()
         return jsonify({"ok": False, "error": str(exc)}), 500
 
@@ -10396,6 +10599,9 @@ def _ngenie_build_data_operation_messages(
     attachments: Any = None,
     mobile_mode: bool = False,
 ) -> List[Dict[str, str]]:
+    if _ngenie_compact_active():
+        from .ngenie_context_profile import followup
+        return followup(sys.modules[__name__], user_message, config_uid, node_context, allow_catalog_create, initial_answer, data_results, 'Используй фактические данные; верни только JSON-операции, не повторяй data_requests.')
     classes, _lookup = _ngenie_collect_context(config_uid, include_samples=False)
     selected_ids = ngenie_skill_registry.normalize_skill_ids(
         (initial_answer or {}).get("_ngenie_selected_skill_ids")
@@ -10510,6 +10716,7 @@ def _ngenie_finalize_data_requests_with_llm(
             ]
             return answer
     except Exception:
+        if _ngenie_compact_active(): raise
         traceback.print_exc()
     return None
 
@@ -10658,6 +10865,9 @@ def _ngenie_vision_result_string(content: Any) -> str:
 
 
 def _ngenie_generate_vision(prompt: str, image_data_url: str, config_uid: str = "") -> str:
+    selection = getattr(g, "ngenie_provider", None) if has_request_context() else None
+    if selection and selection["provider"] == "litertlm":
+        raise RuntimeError("Local server AI: image analysis is not supported")
     key, url, model = _ngenie_vision_credentials()
     system_text = (
         "Analyze the attached image and return only the result requested by the user. "
@@ -10761,6 +10971,7 @@ def api_ngenie_generate():
 
 @client_bp.route("/api/ngenie/mobile/plan", methods=["POST"])
 @_ngenie_api_auth_required
+@_ngenie_selected_provider
 def api_ngenie_mobile_plan():
     j = request.get_json(force=True) or {}
     message = str(j.get("message") or "").strip()
@@ -10774,6 +10985,9 @@ def api_ngenie_mobile_plan():
         return jsonify({"ok": False, "error": "empty message"}), 400
     if not config_uid:
         return jsonify({"ok": False, "error": "empty config_uid"}), 400
+    g.ngenie_mobile_history = j.get("chat_history") or []
+    if not _ngenie_all_repos(config_uid):
+        return jsonify(ok=False, error="configuration not found"), 404
     try:
         res = ngenie_core.build_mobile_plan(
             rt=sys.modules[__name__],
@@ -10786,14 +11000,20 @@ def api_ngenie_mobile_plan():
             debug=bool(j.get("debug")),
             client_capabilities=client_capabilities,
         )
+        if res.get('operations') and not res.get('operation_handler_code'):
+            res['operation_preview']=_ngenie_operation_preview(res['operations'],config_uid,node_context)
         return jsonify(res)
     except Exception as exc:
+        from ai_engine.inference import ContextBudgetError
+        if isinstance(exc, ContextBudgetError):
+            return jsonify({"ok": False, "error": str(exc), "error_code": "local_context_limit"}), 422
         traceback.print_exc()
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 
 @client_bp.route("/api/ngenie/mobile/finalize", methods=["POST"])
 @_ngenie_api_auth_required
+@_ngenie_selected_provider
 def api_ngenie_mobile_finalize():
     j = request.get_json(force=True) or {}
     state = j.get("state") if isinstance(j.get("state"), dict) else {}
@@ -10812,8 +11032,13 @@ def api_ngenie_mobile_finalize():
             handler_result=handler_result,
             debug=bool(j.get("debug")),
         )
+        if res.get('operations') and not res.get('operation_handler_code'):
+            res['operation_preview']=_ngenie_operation_preview(res['operations'],str(state.get('config_uid') or ''),state.get('node_context'))
         return jsonify(res)
     except Exception as exc:
+        from ai_engine.inference import ContextBudgetError
+        if isinstance(exc, ContextBudgetError):
+            return jsonify({"ok": False, "error": str(exc), "error_code": "local_context_limit"}), 422
         traceback.print_exc()
         return jsonify({"ok": False, "error": str(exc)}), 500
 
@@ -13702,6 +13927,7 @@ def client_settings():
         _set_setting("scanner_ws_enabled", enabled)
         ngenie_enabled = "1" if (request.form.get("ngenie_enabled") in ("1", "on", "true", "True")) else "0"
         _set_setting("ngenie_enabled", ngenie_enabled)
+        _set_setting("ngenie_confirm_changes", "1" if request.form.get("ngenie_confirm_changes") in ("1","on","true","True") else "0")
         _set_setting("menu_group_by_config", "1" if request.form.get("menu_group_by_config") in ("1", "on", "true", "True") else "0")
         _set_setting("one_window_mode", "1" if request.form.get("one_window_mode") in ("1", "on", "true", "True") else "0")
         if _client_is_admin():
@@ -13716,6 +13942,7 @@ def client_settings():
         scanner_ws_url=_get_setting("scanner_ws_url", "ws://127.0.0.1:8765"),
         scanner_ws_enabled=(_get_setting("scanner_ws_enabled", "1") not in ("0", "false", "False", "no", "off")),
         ngenie_enabled=_client_ngenie_enabled(),
+        ngenie_confirm_changes=_ngenie_confirm_changes(),
         menu_group_by_config=str(_get_setting("menu_group_by_config", "1")).lower() not in ("0", "false", "no", "off"),
         one_window_mode=str(_get_setting("one_window_mode", "1")).lower() not in ("0", "false", "no", "off"),
         is_admin=_client_is_admin(),
@@ -14318,12 +14545,20 @@ def api_section_data():
                 raw = (raw or "").strip()
                 if not raw:
                     continue
-                if "|" in raw:
-                    t, k = raw.split("|", 1)
-                else:
-                    t, k = raw, raw
+                parts = raw.split("|", 3)
+                if len(parts) == 4 and parts[3].strip().lower() == "mobile":
+                    continue
+                t, k = (parts[0], parts[1]) if len(parts) >= 2 else (raw, raw)
                 title = (t or "").strip()
                 key = (k or "").strip()
+                svg_b64 = parts[2].strip() if len(parts) >= 3 else ""
+                # Only expose bounded valid Base64 SVG as an image (not HTML).
+                if svg_b64:
+                    try:
+                        if len(svg_b64) > 65536 or not base64.b64decode(svg_b64, validate=True).decode("utf-8").lstrip().startswith("<svg"):
+                            svg_b64 = ""
+                    except Exception:
+                        svg_b64 = ""
                 if not title or not key:
                     continue
                 start_menu_cmds_ui.append({
@@ -14331,6 +14566,7 @@ def api_section_data():
                     "repo": repo.name,
                     "title": title,
                     "key": key,
+                    "svg_b64": svg_b64,
                 })
 
         
@@ -16577,6 +16813,15 @@ def node_form(config_uid: str, class_name: str, node_id: str):
     if not cls:
         abort(404)
 
+    planner_pages = {'erp_aps_workspace':'production_planning.dashboard',
+                     'erp_dispatch_workspace':'production_planning.dispatch',
+                     'erp_finance_workspace':'production_planning.finance',
+                     'erp_inventory_workspace':'production_planning.inventory',
+                     'erp_overview_workspace':'production_planning.overview'}
+    page = planner_pages.get(cls.get('ngenie_role'))
+    if page and _client_repo_is_local(repo) and 'production_planning' in current_app.blueprints:
+        return redirect(url_for(page,cfg=config_uid))
+
     # Native module types must NEVER silently render the generic node form.
     # If a deployment missed resource_specs/, report the missing module.
     if _class_type_value(cls) in {"resource_binding", "resource_specification"}:
@@ -18353,7 +18598,10 @@ def api_node_event_web():
                             _run_web_nodascript_action(code, node._data_cache, node, repo.config_uid)
                         continue
                     if not ns_only and m and hasattr(node, m):
-                        getattr(node, m)(payload)
+                        result = getattr(node, m)(payload)
+                        if isinstance(result,tuple) and len(result)==2 and result[0] is False:
+                            details=result[1] if isinstance(result[1],dict) else {}
+                            return jsonify(ok=False,error=str(details.get('error') or 'Операция отклонена')),409
                         if getattr(node, "_ui_layout", None) is not None:
                             new_layout = node._ui_layout
 

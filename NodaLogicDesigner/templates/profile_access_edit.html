@@ -2,9 +2,9 @@
 {% block title %}{{ _('Profile access') }}{% endblock %}
 
 {% block content %}
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css">
-<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-python.min.js"></script>
+<link rel="stylesheet" href="{{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css') }}">
+<script src="{{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js') }}"></script>
+<script src="{{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-python.min.js') }}"></script>
 
 <style>
   .profile-code-editor{display:block;width:100%;min-height:220px;white-space:pre;tab-size:4;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace;background:#f8f9fa;}

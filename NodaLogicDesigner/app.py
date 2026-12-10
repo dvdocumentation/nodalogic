@@ -221,24 +221,23 @@ import inspect
 
 #******************************************************************
 #CHANGE IT WITH YOUR VALUES
-DEEPSEEK_API_KEY = ''
+DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
 # Maximum number of technical candidates passed back to nGenie for one
 # semantic resolve step. Subject-specific rules stay in class ngenie_prompt.
 NGENIE_RESOLVE_CANDIDATE_LIMIT = 10
-ADMIN_LOGIN = ''
-FLASK_SECRET= ''
+SELF_HOSTED = os.environ.get("NODA_SELF_HOSTED") == "1"
+ADMIN_LOGIN = os.environ.get("NODA_ADMIN_EMAIL", "")
+S3_ENDPOINT = os.environ.get("NODA_S3_ENDPOINT", "").rstrip("/")
+S3_BUCKET = os.environ.get("NODA_S3_BUCKET", "")
 
-S3_ENDPOINT = "https://s3.ru1.storage.beget.cloud"
-S3_BUCKET = "bf871c2d93ee-s3noda"
-
-s3 = boto3.client(
-    "s3",
-    endpoint_url=S3_ENDPOINT,
-    aws_access_key_id="",
-    aws_secret_access_key="",
-    config=Config(signature_version="s3v4"),
-    region_name="ru1",
-)
+s3 = None
+if S3_ENDPOINT and S3_BUCKET:
+    s3 = boto3.client(
+        "s3",
+        endpoint_url=S3_ENDPOINT,
+        config=Config(signature_version="s3v4"),
+        region_name=os.environ.get("AWS_REGION", "ru1"),
+    )
 
 SCRIPT_TEXT_METHODS = {"NodaScript", "PythonScript"}
 HTTP_REQUEST_METHOD = "HTTPRequest"
@@ -429,13 +428,10 @@ def _noda_download_json_cached(download_url: str, *, force_refresh: bool = False
 
 NL_FORMAT = "1.1"
 
-DEFAULT_PUSH_GATEWAY_TOKEN = "I2YixHv7-5e5s2s45SWiQ2GPufGWkdz9Zn05DFY7Ip2wxRpI"
-# Public address of this installation.  This deployment has one fixed HTTPS domain,
-# so do not derive links from nginx/internal Flask request data.
-NMAKER_SERVER_URL = "https://nmaker.pw"
+NMAKER_SERVER_URL = os.environ.get("NODA_MESSENGER_GATEWAY", "" if SELF_HOSTED else "https://nmaker.pw")
 PUSH_GATEWAY_URL = os.environ.get("PUSH_GATEWAY_URL", "").rstrip("/")
-PUSH_GATEWAY_TOKEN = os.environ.get("PUSH_GATEWAY_TOKEN", DEFAULT_PUSH_GATEWAY_TOKEN)
-PUBLIC_API_BASE_URL = "https://nmaker.pw"
+PUSH_GATEWAY_TOKEN = os.environ.get("PUSH_GATEWAY_TOKEN", "")
+PUBLIC_API_BASE_URL = os.environ.get("NODA_PUBLIC_URL", "" if SELF_HOSTED else "https://nmaker.pw").rstrip("/")
 
 
 
@@ -1897,6 +1893,13 @@ os.makedirs(STORAGE_BASE_PATH, exist_ok=True)
 app = Flask(__name__)
 
 
+@app.template_global()
+def asset_url(url):
+    if SELF_HOSTED:
+        return url_for("static", filename="vendor/" + url.split("://", 1)[1])
+    return url
+
+
 def _accept_rejected_response(exc):
     payload = getattr(exc, "payload", None) or {}
     error_code = str(getattr(exc, "error_code", None) or "ACCEPT_REJECTED")
@@ -2311,7 +2314,7 @@ def handle_discussion_websocket(ws):
     _cleanup_discussion_ws()
 
 
-app.config['SECRET_KEY'] = os.environ.get('NODA_FLASK_SECRET', FLASK_SECRET)
+app.config['SECRET_KEY'] = os.environ.get('NODA_FLASK_SECRET') or secrets.token_urlsafe(48)
 app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///db.sqlite'
 
 app.config['SQLALCHEMY_BINDS'] = {
@@ -3157,11 +3160,15 @@ try:
     client_bp = client_routes.client_bp
     app.register_blueprint(client_bp)
     try:
-        client_routes.start_server_timer_scheduler(app)
+        if not SELF_HOSTED:
+            client_routes.start_server_timer_scheduler(app)
     except Exception as _timer_e:
         print('Server timer scheduler not started:', _timer_e)
 except Exception as _e:
     print('Client blueprint not loaded:', _e)
+
+from ai_engine.routes import register as register_ai_engine
+register_ai_engine(app, ADMIN_LOGIN)
 
 # Mobile Android uses the same API base URL as /api/config/... .  Keep
 # root /api/ngenie/mobile/* aliases in addition to the /client/* routes,
@@ -3272,6 +3279,8 @@ def check_api_token(token: str):
 
 @app.route("/api/auth/register", methods=["POST"])
 def api_auth_register():
+    if SELF_HOSTED:
+        return jsonify(error='Registration is disabled'), 403
     data = request.get_json(silent=True) or {}
     email = (data.get("email") or "").strip().lower()
     password = data.get("password") or ""
@@ -3458,6 +3467,8 @@ def get_upload_url():
     upload_user_id = str(getattr(upload_user, 'id', '') or 'user').strip() or 'user'
     object_key = f"uploads/chat/{upload_user_id}/{uuid.uuid4().hex}{ext}"
 
+    if s3 is None:
+        return jsonify(ok=False, error="S3 storage is not configured"), 503
     url = s3.generate_presigned_url(
         ClientMethod="put_object",
         Params={
@@ -6765,14 +6776,20 @@ def _contract_object_version(payload: dict) -> str:
 
 
 def _contract_public_url(contract: Contract) -> str:
+    if has_request_context():
+        return url_for("contract_download", contract_uid=contract.uid, _external=True)
     return f"{PUBLIC_API_BASE_URL}/api/contracts/{contract.uid}"
 
 
 def _contract_ack_url(contract: Contract) -> str:
+    if has_request_context():
+        return url_for("contract_ack", contract_uid=contract.uid, _external=True)
     return f"{PUBLIC_API_BASE_URL}/api/contracts/{contract.uid}/ack"
 
 
 def _contract_add_url(contract: Contract) -> str:
+    if has_request_context():
+        return url_for("contract_add_info", contract_uid=contract.uid, _external=True)
     return f"{PUBLIC_API_BASE_URL}/api/contracts/{contract.uid}/add"
 
 
@@ -14790,6 +14807,9 @@ def contracts_prepare_config_nmaker(config_uid):
 
 
 # Editor/configuration routes are kept in a separate module; API/runtime routes stay here.
+if __name__ == '__main__':
+    os.environ.setdefault('NODA_PUBLIC_SITE_V2', '1')
+
 try:
     from editor_routes import register_editor_routes
     register_editor_routes(app, globals())
@@ -14808,14 +14828,21 @@ except ImportError as _e:
 # optional Rust compute kernels share one JSON contract; domain workstations,
 # production tasks and MES events remain NodaLogic configuration nodes.
 
+try:
+    import production_planning
+    production_planning.init_app(app)
+except ImportError as _e:
+    print('Production planning module not loaded:', _e)
+
 # Optional Solutions module. Folder-based feature flag: remove the `solutions`
 # package and no model/migration/routes/templates are loaded.
-try:
-    import solutions
-    if solutions.available():
-        solutions.init_app(app, globals())
-except Exception as _e:
-    print('Solutions module not loaded:', _e)
+if not SELF_HOSTED:
+    try:
+        import solutions
+        if solutions.available():
+            solutions.init_app(app, globals())
+    except Exception as _e:
+        print('Solutions module not loaded:', _e)
 
 
 _SEMANTIC_MODEL_WARMUP_STARTED = False
@@ -14905,14 +14932,15 @@ except Exception as _mcp_e:
 
 # Optional NodaLogic MCP Pro (admin-only; folder-presence switch)
 # Remove the mcp_pro/ directory to disable the endpoint on next restart.
-try:
-    import sys as _mcp_pro_sys
-    from mcp_pro import register_mcp_pro as _register_mcp_pro
-    _register_mcp_pro(app, _mcp_pro_sys.modules[__name__])
-except ImportError as _mcp_pro_import_error:
-    print("MCP Pro not installed:", _mcp_pro_import_error)
-except Exception as _mcp_pro_load_error:
-    print("MCP Pro initialization FAILED:", _mcp_pro_load_error)
+if not SELF_HOSTED:
+    try:
+        import sys as _mcp_pro_sys
+        from mcp_pro import register_mcp_pro as _register_mcp_pro
+        _register_mcp_pro(app, _mcp_pro_sys.modules[__name__])
+    except ImportError as _mcp_pro_import_error:
+        print("MCP Pro not installed:", _mcp_pro_import_error)
+    except Exception as _mcp_pro_load_error:
+        print("MCP Pro initialization FAILED:", _mcp_pro_load_error)
 
 if __name__ == '__main__':
     with app.app_context():
@@ -15320,7 +15348,7 @@ if __name__ == '__main__':
         return app(environ, start_response)
     
     server = WSGIServer(
-        ('127.0.0.1', 5000),
+        ('0.0.0.0', 5000),
         application,
         handler_class=WebSocketHandler
     )
