@@ -14806,6 +14806,9 @@ def contracts_prepare_config_nmaker(config_uid):
     )
 
 
+from self_hosted.bootstrap import register_bootstrap_command
+register_bootstrap_command(app, ADMIN_LOGIN)
+
 # Editor/configuration routes are kept in a separate module; API/runtime routes stay here.
 if __name__ == '__main__':
     os.environ.setdefault('NODA_PUBLIC_SITE_V2', '1')

@@ -1,0 +1,15 @@
+**/__pycache__/
+**/*.py[cod]
+.venv/
+NodaLogicDesigner/instance/
+NodaLogicDesigner/node_storage/
+NodaLogicDesigner/Handlers/
+NodaLogicDesigner/UserFiles/
+NodaLogicDesigner/tasks.db*
+NodaLogicDesigner/static/vendor/
+.env
+solutions/
+mcp_pro/
+ngenie_code/
+resource_specs/
+cost_graph/

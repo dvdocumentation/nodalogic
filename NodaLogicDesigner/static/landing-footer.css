@@ -1,0 +1,13 @@
+.site-footer { padding: 26px 0; background: #f8f7fa; border-top: 1px solid #e7e5ef; }
+.footer-row { display: flex; justify-content: space-between; align-items: center; gap: 20px; color: #8e8a99; font-size: 12px; }
+.footer-row > div:first-child { display: flex; gap: 10px; align-items: baseline; }
+.footer-row-legal { align-items: flex-start; }
+.footer-brand-block { display: flex !important; flex-direction: column; gap: 7px !important; align-items: flex-start !important; }
+.footer-brand-line { display: flex; gap: 10px; align-items: baseline; }
+.footer-owner { color: #767280; font-size: 11px; line-height: 1.5; }
+.footer-owner a { color: #6547d6; text-decoration: none; }
+.footer-owner a:hover { text-decoration: underline; }
+.footer-row strong { color: #171728; font-size: 14px; }
+
+.site-footer .landing-container { width: min(1180px, calc(100% - 40px)); margin: 0 auto; }
+@media (max-width: 680px) { .footer-row { align-items: flex-start; flex-direction: column; } }

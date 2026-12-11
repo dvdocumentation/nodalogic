@@ -1,0 +1,67 @@
+    {% set apk_releases = [
+        {'date': '10.12.2026', 'version': '5.90.00',
+         'url': 'https://drive.google.com/file/d/1eTfIjUGJiH48_bRB8OVQ3BgBwSHg5tkq/view?usp=sharing',
+         'description_ru': 'Поддержка локальных моделей, QuantLedger на мобильном устройстве, нативная синхронизация изображений через сервер.',
+         'description_en': 'Support for local models, QuantLedger on mobile devices, and native image synchronization through the server.'},
+        {'date': '22.10.2026', 'version': '5.75.05',
+         'url': 'https://drive.google.com/open?id=0B86iSsodknj4dGx6aUlXbU83OU0&resourcekey=0-nkH-2dNJuR93cilyvWv_8w&usp=drive_fs',
+         'description_ru': 'Новые возможности разметки и работы с файлами, фото, фильтрами.',
+         'description_en': 'New features for markup and working with files, photos, and filters.'}
+    ] %}
+    <section id="android-releases" class="apk-releases" aria-labelledby="apk-releases-title">
+        <style>
+            .apk-releases { padding-block: clamp(28px, 5vw, 65px); border-top: 1px solid var(--line, #d3d9e0); }
+            .apk-releases .apk-wrap { width: min(1130px, calc(100% - 40px)); margin-inline: auto; }
+            main.shell .apk-releases .apk-wrap { width: 100%; }
+            .apk-releases .apk-heading { display: flex; align-items: center; gap: 14px; margin-bottom: 12px; }
+            .apk-releases .apk-heading-icon { color: var(--accent, #204986); flex: 0 0 auto; }
+            .apk-releases svg { display: block; width: 1.1em; height: 1.1em; }
+            .apk-releases .apk-heading-icon svg { width: 30px; height: 30px; }
+            .apk-releases .apk-kicker { margin: 0 0 5px; color: var(--accent, #204986); font-size: .73rem; font-weight: 750; text-transform: uppercase; letter-spacing: .105em; }
+            .apk-releases h2 { margin: 0; color: var(--ink, #15181e); font-size: clamp(1.65rem, 3vw, 2.2rem); letter-spacing: -.03em; line-height: 1.2; }
+            .apk-releases .apk-intro { margin: 0 0 22px; color: var(--muted, #535c69); }
+            .apk-releases .apk-entry { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding-block: 18px; border-block-start: 1px solid var(--line, #d3d9e0); }
+            .apk-releases .apk-entry:last-child { border-block-end: 1px solid var(--line, #d3d9e0); }
+            .apk-releases .apk-details { min-width: 0; }
+            .apk-releases .apk-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 4px; }
+            .apk-releases .apk-date { color: var(--muted, #535c69); font-size: .875rem; font-variant-numeric: tabular-nums; }
+            .apk-releases .apk-version { color: var(--ink, #15181e); font-weight: 750; }
+            .apk-releases .apk-beta { color: var(--accent, #204986); font-size: .75rem; font-weight: 750; }
+            .apk-releases .apk-description { margin: 0; color: var(--muted, #535c69); overflow-wrap: anywhere; }
+            .apk-releases .apk-download { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; gap: 8px; min-height: 44px; padding: 8px 14px; border: 1px solid var(--accent, #204986); border-radius: 5px; color: var(--accent, #204986); font-weight: 650; text-decoration: none; }
+            .apk-releases .apk-download:hover { background: var(--wash, #f4f6f9); }
+            .apk-releases .apk-download:focus-visible { outline: 3px solid var(--accent, #204986); outline-offset: 4px; }
+            @media (max-width: 650px) {
+                .apk-releases .apk-entry { align-items: flex-start; flex-direction: column; gap: 12px; }
+            }
+        </style>
+        <div class="apk-wrap">
+            <div class="apk-heading">
+                <span class="apk-heading-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2h8a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm3 17h2"/></svg></span>
+                <div>
+                    <p class="apk-kicker">Android · APK</p>
+                    <h2 id="apk-releases-title">{% if is_en %}Download Android builds{% else %}Сборки Android-приложения{% endif %}</h2>
+                </div>
+            </div>
+            <p class="apk-intro">{% if is_en %}Release archive — choose a version and open its download link.{% else %}Архив релизов — выберите версию и перейдите по ссылке для скачивания.{% endif %}</p>
+            <div class="apk-list">
+                {% for release in apk_releases %}
+                    {% set release_description = release.description_en if is_en else release.description_ru %}
+                    {% set beta_release = 'бета' in (release.description_ru|default('', true)|lower) or 'beta' in (release.description_ru|default('', true)|lower) or 'бета' in (release.description_en|default('', true)|lower) or 'beta' in (release.description_en|default('', true)|lower) %}
+                    <article class="apk-entry">
+                        <div class="apk-details">
+                            <div class="apk-meta">
+                                <time class="apk-date">{{ release.date }}</time>
+                                <span class="apk-version">v{{ release.version }}</span>
+                                {% if beta_release %}<span class="apk-beta">BETA</span>{% endif %}
+                            </div>
+                            {% if release_description %}<p class="apk-description">{{ release_description }}</p>{% endif %}
+                        </div>
+                        <a class="apk-download" href="{{ release.url }}" target="_blank" rel="noopener noreferrer" aria-label="{% if is_en %}Download version{% else %}Скачать версию{% endif %} {{ release.version }}">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/></svg> {% if is_en %}Download APK{% else %}Скачать APK{% endif %}
+                        </a>
+                    </article>
+                {% endfor %}
+            </div>
+        </div>
+    </section>

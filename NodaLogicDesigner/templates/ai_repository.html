@@ -1,0 +1,35 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="container my-4">
+  <h1>{{ _('AI repository') }}</h1>
+  {% with messages = get_flashed_messages(with_categories=true) %}{% for category, message in messages %}
+  <div class="alert alert-{{ 'danger' if category == 'error' else category }}">{{ message }}</div>
+  {% endfor %}{% endwith %}
+  <form method="post" enctype="multipart/form-data" class="card card-body mb-4">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="action" value="upload">
+    <h2 class="h5">{{ _('Upload model') }}</h2>
+    <label class="form-label">{{ _('Model file') }}<input class="form-control" type="file" name="model" accept=".litertlm" required></label>
+    {% for field, label in [('id', 'ID'), ('version', 'Version'), ('name', 'Name'), ('license', 'License'), ('source', 'Source')] %}
+    <label class="form-label">{{ _(label) }}<input class="form-control" name="{{ field }}"></label>
+    {% endfor %}
+    <label class="form-label">{{ _('Minimum RAM (MB)') }}<input class="form-control" type="number" name="min_ram_mb" value="0" min="0"></label>
+    <label class="form-label">{{ _('Visibility') }}<select class="form-select" name="visibility"><option value="draft">{{ _('Draft') }}</option><option value="published">{{ _('Published') }}</option></select></label>
+    <button class="btn btn-primary" type="submit">{{ _('Upload') }}</button>
+  </form>
+  {% for model in models %}
+  <form method="post" class="card card-body mb-3">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ model.id }}"><input type="hidden" name="version" value="{{ model.version }}">
+    <h2 class="h5">{{ model.name }} · {{ model.version }}</h2>
+    <p>{{ model.size }} B · {% if model.published %}{{ _('Published') }}{% else %}{{ _('Draft') }}{% endif %}</p>
+    {% for field, label in [('name', 'Name'), ('license', 'License'), ('source', 'Source')] %}
+    <label class="form-label">{{ _(label) }}<input class="form-control" name="{{ field }}" value="{{ model[field] }}"></label>
+    {% endfor %}
+    <label class="form-label">{{ _('Minimum RAM (MB)') }}<input class="form-control" type="number" name="min_ram_mb" value="{{ model.min_ram_mb }}" min="0"></label>
+    <div><button class="btn btn-primary" name="action" value="edit">{{ _('Save') }}</button>
+    <button class="btn btn-secondary" name="action" value="{{ 'unpublish' if model.published else 'publish' }}">{{ _('Unpublish') if model.published else _('Publish') }}</button>
+    <button class="btn btn-outline-danger" name="action" value="delete">{{ _('Delete') }}</button></div>
+  </form>
+  {% else %}<p>{{ _('No models uploaded yet.') }}</p>{% endfor %}
+</div>
+{% endblock %}

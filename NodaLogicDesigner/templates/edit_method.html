@@ -1,0 +1,23 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="container my-4">
+  <h1>{{ _('Edit method') }}</h1>
+  <form method="post">
+    <label class="form-label" for="name">{{ _('Name') }}</label>
+    <input class="form-control mb-3" id="name" name="name" value="{{ method.name or '' }}" required>
+    <input type="hidden" name="source" value="{{ method.source or 'internal' }}">
+    <input type="hidden" name="ngenie_description" value="{{ method.ngenie_description or '' }}">
+    <label class="form-label" for="engine">{{ _('Engine/Language') }}</label>
+    <select class="form-select mb-3" id="engine" name="engine">
+      {% if method.engine not in ['android_python', 'server_python', 'client_python'] %}<option selected value="{{ method.engine or '' }}">{{ method.engine or '' }}</option>{% endif %}
+      {% for value, label in [('android_python', 'Android/Python'), ('server_python', 'Server/Python'), ('client_python', 'Client/Python')] %}
+      <option value="{{ value }}" {% if method.engine == value %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+    <label class="form-label" for="code">{{ _('Code') }}</label>
+    <input class="form-control mb-3" id="code" name="code" value="{{ method.code or '' }}" required>
+    <button class="btn btn-primary" type="submit">{{ _('Save') }}</button>
+    <a class="btn btn-secondary" href="{{ url_for('edit_class', class_id=method.class_id) }}">{{ _('Cancel') }}</a>
+  </form>
+</div>
+{% endblock %}

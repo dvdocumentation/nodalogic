@@ -1,0 +1,19 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="container my-4">
+  <h1>{{ _('Edit dataset') }}</h1>
+  <form method="post">
+    <label class="form-label" for="name">{{ _('Name') }}</label>
+    <input class="form-control mb-3" id="name" name="name" value="{{ dataset.name or '' }}" required>
+    <label class="form-label" for="hash_indexes">{{ _('Hash indexes') }}</label>
+    <input class="form-control mb-3" id="hash_indexes" name="hash_indexes" value="{{ dataset.hash_indexes or '' }}">
+    <label class="form-label" for="text_indexes">{{ _('Text indexes') }}</label>
+    <input class="form-control mb-3" id="text_indexes" name="text_indexes" value="{{ dataset.text_indexes or '' }}">
+    <label class="form-label" for="view_template">{{ _('View template') }}</label>
+    <textarea class="form-control mb-3" id="view_template" name="view_template" rows="10">{{ dataset.view_template or '' }}</textarea>
+    <label class="form-check mb-3"><input class="form-check-input" type="checkbox" name="autoload" {% if dataset.autoload %}checked{% endif %}> {{ _('Autoload') }}</label>
+    <button class="btn btn-primary" type="submit">{{ _('Save') }}</button>
+    <a class="btn btn-secondary" href="{{ url_for('edit_config', uid=dataset.config.uid, tab='datasets') }}">{{ _('Cancel') }}</a>
+  </form>
+</div>
+{% endblock %}

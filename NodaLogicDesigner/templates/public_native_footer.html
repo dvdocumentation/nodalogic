@@ -1,0 +1,9 @@
+<footer class="site-footer">
+    <div class="landing-container footer-row footer-row-legal">
+        <div class="footer-brand-block">
+            <div class="footer-brand-line"><strong>NodaLogic</strong><span>© {{ current_year }}</span></div>
+            <div class="footer-owner">Воронцов Дмитрий Игоревич · ИНН: 744903672936 · <a href="{{ url_for('public_offer') }}">{% if is_en %}Public offer{% else %}Публичная оферта{% endif %}</a></div>
+        </div>
+        <div>{% if is_en %}Compact business logic. Open architecture. Your configuration.{% else %}Компактная бизнес-логика. Открытая архитектура. Ваша конфигурация.{% endif %}</div>
+    </div>
+</footer>

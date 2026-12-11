@@ -8,7 +8,12 @@ from .repository import ModelRepository
 from .model_metadata import suggest_metadata
 from .settings import load_settings, resolve_choice
 from llm_credentials import load_credentials, DEFAULT_MODEL
-from client_app.ngenie_skill_registry import mobile_skill_bundle
+from hashlib import sha256
+
+
+def mobile_skill_bundle():
+    """The public distribution does not bundle proprietary assistant skills."""
+    return dict(schema_version=1, revision=sha256(b"[]").hexdigest(), skills=[])
 
 
 def register(app, admin_email):

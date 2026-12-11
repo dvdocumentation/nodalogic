@@ -1,0 +1,20 @@
+name: Public source smoke
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  fresh-install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: NodaLogicDesigner/requirements.txt
+      - run: python -m pip install -r requirements.txt
+        working-directory: NodaLogicDesigner
+      - run: python -m self_hosted.vendor_assets
+        working-directory: NodaLogicDesigner
+      - run: python -m unittest discover -s tests -p 'test_public_distribution.py' -v
+        working-directory: NodaLogicDesigner
