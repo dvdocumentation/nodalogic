@@ -93,7 +93,7 @@ docker compose exec -T nodalogic cat /data/initial-password
 
 WMS — не набор экранов. Она управляет физической работой склада: топологией, остатками по ячейкам и партиям, приёмкой, размещением, отбором и пополнением. Настраиваемые обработчики стратегий формируют задания; ТСД исполняют их автономно и синхронизируют результат.
 
-<table><tr><td width="48%"><img src="docs/assets/readme/wms-fefo-ru.png" alt="Иллюстрация стратегии отбора FEFO" width="420"></td><td width="52%"><img src="docs/assets/readme/wms-04.png" alt="Реальные экраны WMS на Android" width="420"></td></tr></table>
+<table><tr><td width="48%"><img src="docs/assets/readme/wms-fefo-ru.png" alt="Иллюстрация стратегии отбора FEFO" width="420"></td><td width="52%"><img src="docs/assets/readme/wms-handheld-en.png" alt="Реальные экраны WMS на Android" width="420"></td></tr></table>
 
 *Иллюстративный маршрут отбора и реальные экраны Android.* Референсная генерируемая WMS доступна в демо в режиме **Runtime only**, без предоставления исходника конфигурации через это демо.
 

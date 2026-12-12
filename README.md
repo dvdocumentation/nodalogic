@@ -91,9 +91,9 @@ A node combines data, links and class-defined behavior. A portable `.nod` config
 
 A WMS orchestrates physical work. Strategy handlers generate receiving, putaway, picking and replenishment tasks using warehouse topology and inventory by bin and lot. Android terminals execute the tasks offline and synchronize the results.
 
-<table><tr><td width="48%"><img src="docs/assets/readme/wms-fefo-en.png" alt="Illustrative FEFO picking strategy" width="420"></td><td width="52%"><img src="docs/assets/readme/wms-04.png" alt="Actual Android WMS screens in Russian" width="420"></td></tr></table>
+<table><tr><td width="48%"><img src="docs/assets/readme/wms-fefo-en.png" alt="Illustrative FEFO picking strategy" width="420"></td><td width="52%"><img src="docs/assets/readme/wms-handheld-en.png" alt="Actual Android WMS screens" width="420"></td></tr></table>
 
-*Illustrative picking route and actual Android WMS screens (Russian UI).* The reference WMS demo is **runtime only**.
+*Illustrative picking route and actual Android WMS screens.* The reference WMS demo is **runtime only**.
 
 [Try WMS](https://nmaker.pw/demo-products?lang=en&product=c928cade-6a10-463a-8320-9245f9f48c4e) · [Watch the WMS demonstration](https://www.youtube.com/watch?v=fUKesWpoGHM)
 
