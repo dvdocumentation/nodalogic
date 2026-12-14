@@ -37,7 +37,7 @@ Prefer a browser? [Install your own Trade Demo](https://nmaker.pw/demo-products?
 
 ### Run NodaLogic
 
-[Download the self-hosted source package **1.0.60**](https://nmaker.pw/public-assets/nodalogic-self-hosted-source-1.0.60.zip), extract it and open a terminal in the folder containing `compose.yaml`. Use Docker Engine 28+ with Compose, or Docker Desktop with Linux containers.
+[Download the self-hosted source package **1.0.61**](https://nmaker.pw/public-assets/nodalogic-self-hosted-source-1.0.61.zip), extract it and open a terminal in the folder containing `compose.yaml`. Use Docker Engine 28+ with Compose, or Docker Desktop with Linux containers.
 
 ```sh
 docker compose up -d --build --wait

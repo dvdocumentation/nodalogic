@@ -37,7 +37,7 @@ AI умеет быстро генерировать код. Сложнее сд�
 
 ### Запустить NodaLogic
 
-[Скачайте self-hosted пакет исходников **1.0.60**](https://nmaker.pw/public-assets/nodalogic-self-hosted-source-1.0.60.zip), распакуйте и откройте терминал в каталоге с `compose.yaml`. Требуется Docker Engine 28+ с Compose или Docker Desktop с Linux-контейнерами.
+[Скачайте self-hosted пакет исходников **1.0.61**](https://nmaker.pw/public-assets/nodalogic-self-hosted-source-1.0.61.zip), распакуйте и откройте терминал в каталоге с `compose.yaml`. Требуется Docker Engine 28+ с Compose или Docker Desktop с Linux-контейнерами.
 
 ```sh
 docker compose up -d --build --wait
