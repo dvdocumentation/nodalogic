@@ -370,21 +370,21 @@ def _ngenie_code_summarize_generation(before: dict, after: dict, request_id: str
         if changed_keys:
             changed.append(f"{name} ({', '.join(changed_keys[:5])}{'…' if len(changed_keys) > 5 else ''})")
 
-    lines = ['Готово. Конфигурация обновлена и прошла валидацию nGenie Code.']
+    lines = [_("Готово. Конфигурация обновлена и прошла валидацию nGenie Code.")]
     if added:
-        lines.append('Добавлены классы: ' + ', '.join(added[:20]) + (f' и еще {len(added)-20}' if len(added) > 20 else ''))
+        lines.append(_("Добавлены классы: ") + ', '.join(added[:20]) + (f' и еще {len(added)-20}' if len(added) > 20 else ''))
     if changed:
-        lines.append('Изменены классы: ' + '; '.join(changed[:20]) + (f'; и еще {len(changed)-20}' if len(changed) > 20 else ''))
+        lines.append(_("Изменены классы: ") + '; '.join(changed[:20]) + (f'; и еще {len(changed)-20}' if len(changed) > 20 else ''))
     if (before.get('sections') or None) != (after.get('sections') or None):
-        lines.append('Обновлены разделы/команды конфигурации.')
+        lines.append(_("Обновлены разделы/команды конфигурации."))
     if (before.get('CommonEvents') or None) != (after.get('CommonEvents') or None):
-        lines.append('Обновлены общие события.')
+        lines.append(_("Обновлены общие события."))
     if str(before.get('nodes_handlers') or '') != str(after.get('nodes_handlers') or ''):
-        lines.append('Сгенерированы/обновлены Android handlers.')
+        lines.append(_("Сгенерированы/обновлены Android handlers."))
     if str(before.get('nodes_server_handlers') or '') != str(after.get('nodes_server_handlers') or ''):
-        lines.append('Сгенерированы/обновлены server handlers.')
+        lines.append(_("Сгенерированы/обновлены server handlers."))
     if instruction_url:
-        lines.append('Инструкция создана и прикреплена к конфигурации.')
+        lines.append(_("Инструкция создана и прикреплена к конфигурации."))
     if request_id:
         lines.append('Debug request id: ' + request_id)
     return '\n'.join(lines)
@@ -844,7 +844,15 @@ def _configuration_is_installed_demo_copy(config) -> bool:
         # Source-available demos intentionally expose their installed configuration in
         # Designer. ``demo_install_allowed`` is copied from the source and acts
         # as the durable marker for such source-available copies.
-        return not bool(getattr(config, 'demo_install_allowed', False))
+        if bool(getattr(config, 'demo_install_allowed', False)):
+            return False
+        try:
+            from solutions.billing import demo_source_purchased
+            if demo_source_purchased(config.user_id, config.demo_source_uid):
+                return False
+        except ImportError:
+            pass
+        return True
     content_uid = str(getattr(config, 'content_uid', '') or '').strip()
     config_uid = str(getattr(config, 'uid', '') or '').strip()
     owner_id = getattr(config, 'user_id', None)
@@ -2939,7 +2947,7 @@ def _wiz_json_field_to_simple(item):
         ds = item.get('dataset') or ''
         return f'{caption}|{field_id}: DataSet("{ds}")'
 
-    if t == 'Spinner':
+    if t in ('Spinner', 'ToggleButtons'):
         ds = item.get('dataset')
         if isinstance(ds, list):
             parts = []
@@ -3922,6 +3930,11 @@ def edit_class(class_id):
                 'server_only': bool(idx.get('server_only')),
                 'ngenie_server_search': bool(idx.get('ngenie_server_search')),
             }
+            if kind.lower() == 'date_index':
+                if not item['keys'] or '|' in item['keys']:
+                    return jsonify({'ok': False, 'error': 'date_index requires exactly one date field'}), 400
+                item['filter_type'] = 'date'
+                item['filter_list_enabled'] = False
             if kind.lower() in {'semantic', 'semantic_index', 'semanic_index'}:
                 default_model = 'intfloat/multilingual-e5-small'
                 item['model'] = str(idx.get('model') or idx.get('model_name') or idx.get('embedding_model') or default_model).strip() or default_model
@@ -6102,7 +6115,7 @@ except Exception:
     # than rejecting supported UI when client_app is temporarily unavailable.
     NODALAYOUT_WEB_ELEMENT_TYPES = frozenset({
         "Text", "Picture", "Files", "Divider", "Separator", "VerticalDivider", "HTML", "Button", "Input", "TextInput", "Switch", "CheckBox",
-        "Table", "Parameters", "NodeChildren", "Spinner",
+        "Table", "Parameters", "NodeChildren", "Spinner", "Period", "ToggleButtons",
         "DatasetField", "DatasetInput", "DatasetLink", "DataSetLink", "NodeInput", "NodeLink", "Reactive",
         "VerticalLayout", "HorizontalLayout", "VerticalScroll", "HorizontalScroll", "Card",
         "Tabs", "Tab", "CodeFrame", "ImageSlider", "PictureGallery",
@@ -9682,7 +9695,7 @@ def ngenie_code_chat(uid):
                         response = {
                             'status': 'ok',
                             'plan_type': ptype,
-                            'message': str(plan_payload.get('message') or 'План решения обновлен.'),
+                            'message': str(plan_payload.get('message') or _("План решения обновлен.")),
                             'messages': _ngenie_code_chat_rows(config),
                         }
                         if ptype == 'questions':
@@ -9789,7 +9802,7 @@ def ngenie_code_question_answers(uid):
         if missing:
             return jsonify({
                 'status': 'error',
-                'message': 'Заполните обязательные поля: ' + ', '.join(missing[:10]),
+                'message': _("Заполните обязательные поля: ") + ', '.join(missing[:10]),
                 'missing_fields': missing,
             }), 400
     qa = {'questions': questions, 'answers': answers, 'action': action}
@@ -9817,7 +9830,7 @@ def ngenie_code_question_answers(uid):
                 response = {
                     'status': 'ok',
                     'plan_type': ptype,
-                    'message': str(plan_payload.get('message') or 'План решения обновлен.'),
+                    'message': str(plan_payload.get('message') or _("План решения обновлен.")),
                     'answers': answers,
                 }
                 if ptype == 'questions':
@@ -9827,7 +9840,7 @@ def ngenie_code_question_answers(uid):
                 db.session.commit()
                 return jsonify(response)
         db.session.commit()
-        return jsonify({'status': 'ok', 'message': 'Ответ сохранен.', 'answers': answers})
+        return jsonify({'status': 'ok', 'message': _("Ответ сохранен."), 'answers': answers})
     except Exception as e:
         db.session.rollback()
         current_app.logger.exception('Failed to save nGenie question answers')
@@ -9850,14 +9863,14 @@ def ngenie_code_chat_new(uid):
             _ngenie_code_add_chat_message(
                 config,
                 'assistant',
-                'Новый этап чата создан. Предыдущая история сохранена в диагностике решения.',
+                _("Новый этап чата создан. Предыдущая история сохранена в диагностике решения."),
                 request_id='',
                 meta={'kind': 'new_chat', 'solution_uid': getattr(solution, 'uid', ''), 'history_preserved': True},
                 commit=False,
             )
         else:
             db.session.query(NGenieCodeChatMessage).filter(NGenieCodeChatMessage.config_id == config.id).delete(synchronize_session=False)
-            _ngenie_code_add_chat_message(config, 'assistant', 'Новый чат создан. История очищена.', request_id='', meta={'kind': 'new_chat'}, commit=False)
+            _ngenie_code_add_chat_message(config, 'assistant', _("Новый чат создан. История очищена."), request_id='', meta={'kind': 'new_chat'}, commit=False)
         db.session.commit()
         return jsonify({'status': 'ok', 'messages': _ngenie_code_chat_rows(config)})
     except Exception as e:
@@ -9932,7 +9945,7 @@ def ngenie_code_write_instruction(uid):
         _release_db_before_external_llm()
         config.ngenie_code_instruction = ngenie_code.call_llm(ngenie_code.build_system_prompt(request_id=request_id), doc_prompt, max_tokens=8000, debug_stage="write_instruction_manual")
         _ngenie_code_mark_locked(config)
-        assistant_text = "Инструкция создана и прикреплена к конфигурации."
+        assistant_text = _("Инструкция создана и прикреплена к конфигурации.")
         _ngenie_code_add_chat_message(config, 'assistant', assistant_text, request_id=request_id, meta={'kind': 'write_instruction_manual'}, commit=False)
         db.session.commit()
         return jsonify({
@@ -9966,7 +9979,7 @@ def ngenie_code_generate_example(uid):
         _release_db_before_external_llm()
         config.ngenie_code_example = ngenie_code.call_llm(ngenie_code.build_system_prompt(request_id=request_id), example_prompt, max_tokens=8000, debug_stage="generate_example_manual")
         _ngenie_code_mark_locked(config)
-        assistant_text = "Пример создан и прикреплен к конфигурации."
+        assistant_text = _("Пример создан и прикреплен к конфигурации.")
         _ngenie_code_add_chat_message(config, 'assistant', assistant_text, request_id=request_id, meta={'kind': 'generate_example_manual'}, commit=False)
         db.session.commit()
         return jsonify({
@@ -11024,6 +11037,7 @@ UI_COMPONENT_TEMPLATES = OrderedDict([
     ('Bar chart', '{"type":"bar","id":"sales_bar","caption":"Monthly sales","value":"@bar_points","show_legend":true,"height":300,"width":-1}'),
     ('Line chart', '{"type":"line","id":"sales_line","caption":"Sales trend","value":"@line_points","show_legend":true,"smooth":true,"height":300,"width":-1}'),
     ('Button', '{"type":"Button","id":"btn_update","caption":"Simple button"}'),
+    ('Button (primary)', '{"type":"Button","id":"btn_confirm","caption":"Confirm","primary":true}'),
     ('Switch', '{"type":"Switch","caption":"Setting 1","id":"sw1","value":"@sw1"}'),
     ('CheckBox', '{"type":"CheckBox","caption":"My checkbox","id":"cb1","value":"@cb1"}'),
     ('Input', '{"type":"Input","caption":"My input","id":"my_input1","input_type":"number","value":"@my_input1"}'),
@@ -11034,6 +11048,8 @@ UI_COMPONENT_TEMPLATES = OrderedDict([
     ('DatasetField', '{"type":"DatasetField","dataset":"goods","value":"@product"}'),
     ('NodeInput', '{"type":"NodeInput","dataset":"operations","value":"@my_node"}'),
     ('Spinner', '{"type":"Spinner","id":"my_spinner","caption":"my select:","value":"@my_spinner", "dataset":spinner_dataset}'),
+    ('Period', '{"type":"Period","caption":"Период","from_id":"date_from","to_id":"date_to"}'),
+    ('ToggleButtons', '{"type":"ToggleButtons","id":"mode","caption":"Режим","value":"@mode","dataset":[{"_id":"one","_view":"Первый"},{"_id":"two","_view":"Второй"}]}'),
     ('NodeLink', '{"type":"NodeLink","value":""}'),
     ('DatasetLink', '{"type":"DatasetLink","value":""}'),
     ('Card', '{"type":"Card","value":[[]]}'),
@@ -12432,6 +12448,7 @@ def _load_article_meta(lang: str, slug: str):
 
     return {
         'slug': slug,
+        'translation_key': str(raw.get('translation_key') or slug),
         'lang': lang,
         'title': title,
         'announcement': announcement,
@@ -12672,6 +12689,8 @@ def article_page(lang: str, slug: str):
             return redirect(url_for('article_page', lang=lang, slug=slug) + '#comments')
 
     raw_html = (folder / 'article.html').read_text(encoding='utf-8')
+    from public_site.seo import article_head
+    raw_html = article_head(raw_html, lang, slug, meta)
     response = make_response(
         _inject_article_chrome(
             raw_html,
@@ -12711,20 +12730,28 @@ def _clean_contact_header(value: str, limit: int) -> str:
 
 
 def _landing_product_prices(landing_lang: str) -> dict:
-    """Read public Solution prices when the optional Solutions package exists."""
+    """Return current admin-configured public prices for Solutions and MCP Pro."""
     locale = 'en' if str(landing_lang or '').lower().startswith('en') else 'ru'
     try:
-        from solutions.billing import product_prices_for_locale
-        return product_prices_for_locale(locale)
+        from solutions.billing import format_money, mcp_pro_monthly_price, product_prices_for_locale
+        result = product_prices_for_locale(locale)
+        mcp = mcp_pro_monthly_price()
+        result['mcp_pro'] = {
+            'display': format_money(mcp['amount'], mcp['currency'], locale),
+            'currency': mcp['currency'],
+        }
+        return result
     except Exception:
         if locale == 'en':
             return {
                 'wms': {'current_display': '$550', 'regular_display': '$550', 'promo_active': False},
                 'custom': {'current_display': '$420', 'regular_display': '$420', 'promo_active': False},
+                'mcp_pro': {'display': '1,500 RUB', 'currency': 'RUB'},
             }
         return {
             'wms': {'current_display': '55 000 руб.', 'regular_display': '55 000 руб.', 'promo_active': False},
             'custom': {'current_display': '35 000 руб.', 'regular_display': '35 000 руб.', 'promo_active': False},
+            'mcp_pro': {'display': '1 500 руб.', 'currency': 'RUB'},
         }
 
 
@@ -12834,23 +12861,48 @@ def _load_password_reset_user(token: str):
     return user
 
 
+def _send_configured_email(mail: EmailMessage) -> None:
+    """Send platform mail through the configured SMTP relay."""
+    host = str(os.getenv('NODALOGIC_CONTACT_SMTP_HOST') or '').strip()
+    if host:
+        # Explicit SMTP settings apply to both contact and recovery mail.
+        try:
+            port = int(str(os.getenv('NODALOGIC_CONTACT_SMTP_PORT') or '465').strip())
+        except ValueError:
+            port = 465
+        username = str(os.getenv('NODALOGIC_CONTACT_SMTP_USERNAME') or '').strip()
+        password = str(os.getenv('NODALOGIC_CONTACT_SMTP_PASSWORD') or '')
+        sender = str(os.getenv('NODALOGIC_CONTACT_SMTP_FROM') or username or 'site@nmaker.pw').strip()
+        use_ssl = str(os.getenv('NODALOGIC_CONTACT_SMTP_SSL') or '1').strip().lower() in {'1', 'true', 'yes', 'on'}
+        use_starttls = str(os.getenv('NODALOGIC_CONTACT_SMTP_STARTTLS') or '0').strip().lower() in {'1', 'true', 'yes', 'on'}
+    else:
+        # Preserve the existing NotiSend fallback for other installations.
+        host, port = 'smtp.msndr.net', 465
+        username = str(os.getenv('NODALOGIC_CONTACT_NOTISEND_USERNAME') or '').strip()
+        password = str(os.getenv('NODALOGIC_CONTACT_NOTISEND_API_KEY') or '')
+        sender = str(os.getenv('NODALOGIC_CONTACT_NOTISEND_FROM') or 'site@nmaker.pw').strip()
+        use_ssl, use_starttls = True, False
+        if not username or not password:
+            raise RuntimeError('SMTP credentials are not configured')
+
+    mail['From'] = sender
+    smtp_cls = smtplib.SMTP_SSL if use_ssl else smtplib.SMTP
+    options = {'timeout': 20}
+    if use_ssl:
+        options['context'] = ssl.create_default_context()
+    with smtp_cls(host, port, **options) as smtp:
+        if not use_ssl and use_starttls:
+            smtp.starttls(context=ssl.create_default_context())
+        if username:
+            smtp.login(username, password)
+        smtp.send_message(mail)
+
+
 def _send_password_reset_email(*, recipient: str, reset_url: str, lang: str) -> None:
     """Send a password-reset link through the configured recovery relay."""
-    host = str(os.getenv('NODALOGIC_CONTACT_SMTP_HOST') or 'smtp.beget.com').strip()
-    try:
-        port = int(str(os.getenv('NODALOGIC_CONTACT_SMTP_PORT') or '465').strip())
-    except Exception:
-        port = 465
-    username = str(os.getenv('NODALOGIC_CONTACT_SMTP_USERNAME') or 'site@nmaker.pw').strip()
-    password = str(os.getenv('NODALOGIC_CONTACT_SMTP_PASSWORD') or 'Ferret_2016')
-    sender = str(os.getenv('NODALOGIC_CONTACT_SMTP_FROM') or username or 'site@nmaker.pw').strip()
-    use_ssl = str(os.getenv('NODALOGIC_CONTACT_SMTP_SSL') or '1').strip().lower() in {'1', 'true', 'yes', 'on'}
-    use_starttls = str(os.getenv('NODALOGIC_CONTACT_SMTP_STARTTLS') or '0').strip().lower() in {'1', 'true', 'yes', 'on'}
-
     is_en = str(lang or '').lower().startswith('en')
     mail = EmailMessage()
     mail['Subject'] = 'NodaLogic password reset' if is_en else 'Восстановление пароля NodaLogic'
-    mail['From'] = sender
     mail['To'] = recipient
     if is_en:
         mail.set_content(
@@ -12865,13 +12917,7 @@ def _send_password_reset_email(*, recipient: str, reset_url: str, lang: str) -> 
             'Если вы не запрашивали восстановление пароля, просто проигнорируйте это письмо.\n'
         )
 
-    smtp_cls = smtplib.SMTP_SSL if use_ssl else smtplib.SMTP
-    with smtp_cls(host, port, timeout=20) as smtp:
-        if not use_ssl and use_starttls:
-            smtp.starttls()
-        if username:
-            smtp.login(username, password)
-        smtp.send_message(mail)
+    _send_configured_email(mail)
 
 
 @_routes.route('/forgot-password', methods=['GET', 'POST'])
@@ -12960,17 +13006,11 @@ def reset_password(token: str):
 
 
 def _send_landing_contact_email(*, name: str, email: str, company: str, message: str) -> None:
-    """Send landing-page feedback through NotiSend's authenticated SMTP relay."""
-    username = (os.getenv('NODALOGIC_CONTACT_NOTISEND_USERNAME') or '').strip()
-    api_key = (os.getenv('NODALOGIC_CONTACT_NOTISEND_API_KEY') or '').strip()
-    sender = (os.getenv('NODALOGIC_CONTACT_NOTISEND_FROM') or 'site@nmaker.pw').strip()
+    """Send landing-page feedback through the configured SMTP relay."""
     recipient = (os.getenv('NODALOGIC_CONTACT_TO') or 'dv1555@hotmail.com').strip()
-    if not username or not api_key:
-        raise RuntimeError('NotiSend SMTP credentials are not configured')
 
     mail = EmailMessage()
     mail['Subject'] = f'NodaLogic website: {name or email}'
-    mail['From'] = sender
     mail['To'] = recipient
     mail['Reply-To'] = email
     mail.set_content(
@@ -12981,9 +13021,7 @@ def _send_landing_contact_email(*, name: str, email: str, company: str, message:
         f'{message}\n'
     )
 
-    with smtplib.SMTP_SSL('smtp.msndr.net', 465, timeout=20, context=ssl.create_default_context()) as smtp:
-        smtp.login(username, api_key)
-        smtp.send_message(mail)
+    _send_configured_email(mail)
 
 
 @_routes.route('/index.html', methods=['GET'])
@@ -13709,6 +13747,17 @@ def demo_products_page():
             Configuration.uid.in_(installed_config_uids),
         )
     ).scalars().all() if installed_config_uids else []
+    try:
+        from solutions.billing import demo_product_prices, demo_source_purchased, checkout_available, robokassa_settings
+        demo_prices = demo_product_prices()
+        yookassa_available = checkout_available()
+        robokassa_available = robokassa_settings()['configured']
+    except ImportError:
+        demo_prices = {}
+        demo_source_purchased = lambda user_id, source_uid: False
+        yookassa_available = robokassa_available = False
+    demo_purchased = {}
+    demo_code_visible = {}
     demo_states = {}
     for product in products:
         key = str(product.content_uid or product.uid)
@@ -13717,6 +13766,8 @@ def demo_products_page():
         if target is None:
             target = next((row for row in installed_configs
                            if str(row.content_uid or row.uid) == key), None)
+        demo_purchased[str(product.uid)] = bool(current_user.is_authenticated and demo_source_purchased(current_user.id, product.uid))
+        demo_code_visible[str(product.uid)] = bool(target and not target.designer_hidden)
         # Legacy installations have no snapshot: offer one update to establish it.
         demo_states[str(product.uid)] = (
             'install' if target is None else
@@ -13728,6 +13779,9 @@ def demo_products_page():
         products=products,
         demo_lang=demo_lang,
         demo_states=demo_states,
+        demo_prices=demo_prices, demo_purchased=demo_purchased, demo_code_visible=demo_code_visible,
+        payment_locale=demo_lang, yookassa_available=yookassa_available,
+        robokassa_available=robokassa_available,
         selected_product=product_uid,
         redesigned_landing='public_site' in current_app.blueprints,
     )
@@ -13751,6 +13805,14 @@ def demo_products_install(source_uid):
         if not str(getattr(source, 'content_uid', '') or '').strip():
             source.content_uid = str(source.uid)
         target = source if int(source.user_id) == int(current_user.id) else _clone_demo_configuration(source, current_user.id)
+        if target is not source:
+            try:
+                from solutions.billing import demo_source_purchased
+                if demo_source_purchased(current_user.id, source.uid):
+                    target.designer_hidden = False
+                    target.demo_install_allowed = True
+            except ImportError:
+                pass
         db.session.flush()
         _add_configuration_to_client_repo(target, current_user.id)
         target.demo_source_revision = _demo_source_revision(source)
@@ -13763,6 +13825,43 @@ def demo_products_install(source_uid):
         current_app.logger.exception('Demo product install failed')
         flash(_('Demo product installation failed') + ': ' + str(exc), 'error')
         return redirect(url_for('demo_products_page'))
+
+
+def install_paid_demo_source(source_uid):
+    """Install or reveal the buyer's own copy, without replacing an existing copy."""
+    from solutions.billing import demo_source_purchased
+    if not bool(getattr(current_user, 'can_designer', False)):
+        abort(403)
+    if not demo_source_purchased(current_user.id, source_uid):
+        abort(403)
+    source = db.session.execute(select(Configuration).where(
+        Configuration.uid == source_uid,
+        sa.or_(Configuration.is_system == False, Configuration.is_system.is_(None)),
+    )).scalar_one_or_none()
+    if source is None:
+        raise ValueError('Демо-конфигурация больше недоступна; обратитесь к администратору.')
+    if int(source.user_id) == int(current_user.id):
+        return source
+    target = db.session.execute(select(Configuration).where(
+        Configuration.user_id == current_user.id, Configuration.demo_source_uid == source_uid,
+    )).scalars().first()
+    if target is None:
+        target = db.session.execute(select(Configuration).where(
+            Configuration.user_id == current_user.id,
+            Configuration.content_uid == str(source.content_uid or source.uid),
+        )).scalars().first()
+        if target is not None:
+            target.demo_source_uid = source_uid
+    if target is None:
+        target = _clone_demo_configuration(source, current_user.id)
+        target.demo_source_revision = _demo_source_revision(source)
+    target.designer_hidden = False
+    target.demo_install_allowed = True
+    db.session.flush()
+    _add_configuration_to_client_repo(target, current_user.id)
+    db.session.commit()
+    _materialize_profile_templates_for_config(target)
+    return target
 
 
 def _prepare_configuration_contract(config, actor):

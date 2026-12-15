@@ -32,13 +32,27 @@
             {% if product.description %}
               <div class="mt-3" style="white-space:pre-wrap;">{{ product.description }}</div>
             {% endif %}
+            {% if not product.demo_install_allowed and product.uid|string in demo_prices %}
+              {% if not current_user.is_authenticated %}
+                <div class="mt-3 fw-semibold">{{ 'Открыть код за' if demo_lang == 'ru' else 'Unlock source code for' }} {{ demo_prices[product.uid|string].display }}</div>
+              {% elif current_user.can_designer and not demo_purchased.get(product.uid|string) and product.user_id != current_user.id %}
+                <div class="mt-3 fw-semibold">{{ 'Открыть код за' if demo_lang == 'ru' else 'Unlock source code for' }} {{ demo_prices[product.uid|string].display }}</div>
+                <form method="post" action="{{ url_for('demo_buy_code', source_uid=product.uid) }}" class="mt-2">{% include '_payment_buttons.html' %}</form>
+              {% endif %}
+            {% endif %}
+            {% if current_user.is_authenticated and current_user.can_designer and demo_purchased.get(product.uid|string) %}
+              <div class="mt-3"><span class="badge text-bg-success">{{ 'Код оплачен' if demo_lang == 'ru' else 'Source code purchased' }}</span>
+              {% if not demo_code_visible.get(product.uid|string) %}
+              <form method="post" action="{{ url_for('demo_install_paid_code', source_uid=product.uid) }}" class="mt-2"><button class="btn btn-success">{{ 'Открыть в конфигураторе' if demo_lang == 'ru' else 'Open in Designer' }}</button></form>
+              {% else %}<a class="btn btn-outline-success btn-sm" href="{{ url_for('dashboard') }}">{{ 'Перейти в конфигуратор' if demo_lang == 'ru' else 'Open Designer' }}</a>{% endif %}</div>
+            {% endif %}
             <div class="small text-muted mt-3"><code>{{ product.content_uid }}</code></div>
             {% if product.demo_install_allowed %}
               <div class="mt-3">
                 <span class="badge text-bg-success"><i class="bi bi-code-slash"></i> {{ 'Код открыт' if demo_lang == 'ru' else 'Source code available' }}</span>
                 <div class="small text-muted mt-1">{{ _('Installation includes an editable Designer copy with configuration metadata and handler sources.') }}</div>
               </div>
-            {% else %}
+            {% elif not demo_purchased.get(product.uid|string) %}
               <div class="mt-3">
                 <span class="badge text-bg-secondary">{{ 'Без доступа к конфигуратору' if demo_lang == 'ru' else 'Runtime only' }}</span>
               </div>

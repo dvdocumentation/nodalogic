@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z')
+_MODEL_CACHE = re.compile(r'model\.litertlm_\d+_\d+\.xnnpack_cache\Z')
 
 def valid_id(value):
     if not isinstance(value, str) or not _ID.fullmatch(value) or value in ('.', '..'):
@@ -108,10 +109,16 @@ class ModelRepository:
             raise ValueError('Удаление моделей через символические ссылки запрещено')
         if directory.resolve() != directory.absolute():
             raise ValueError('Некорректный путь к модели')
-        # Reject unknown contents rather than accidentally deleting unrelated files.
-        if {p.name for p in directory.iterdir()} != {'metadata.json', 'model.litertlm'}:
+        # LiteRT may generate cache files alongside the model. Only remove the
+        # known cache naming pattern; unrelated files must remain protected.
+        entries = list(directory.iterdir())
+        caches = [p for p in entries if _MODEL_CACHE.fullmatch(p.name)]
+        if (any(p.is_symlink() or not p.is_file() for p in caches)
+                or {p.name for p in entries} != {'metadata.json', 'model.litertlm'} | {p.name for p in caches}):
             raise ValueError('Каталог версии содержит неожиданные файлы; проверьте его вручную')
         data = self.get(model_id, version)
+        for cache in caches:
+            cache.unlink()
         # On Windows, unlink fails if another process still has the model mapped.
         # Keep metadata intact in this case so the administrator can retry.
         (directory / 'model.litertlm').unlink()

@@ -113,8 +113,8 @@
           <div class="mb-3 form-check">
             <input type="checkbox" class="form-check-input" id="hierarchyEnabled" name="hierarchy_enabled"
                    {% if class_obj.hierarchy_enabled %}checked{% endif %}>
-            <label class="form-check-label" for="hierarchyEnabled">Иерархический справочник</label>
-            <small class="text-muted d-block">Добавляет признаки группы и родителя. Дочерние элементы хранят ссылку на родителя.</small>
+            <label class="form-check-label" for="hierarchyEnabled">{{ _("Иерархический справочник") }}</label>
+            <small class="text-muted d-block">{{ _("Добавляет признаки группы и родителя. Дочерние элементы хранят ссылку на родителя.") }}</small>
           </div>
           {% endif %}
 
@@ -296,7 +296,7 @@
             <label for="recordView" class="form-label">{{ _('Record template') }}</label>
             <input type="text" class="form-control" id="recordView" name="record_view"
                   value="{{ class_obj.record_view or '' }}"
-                  placeholder="№{number} от {date}">
+                  placeholder="{{ _("№{number} от {date}") }}">
             <small class="text-muted">{{ _('Record display template: use {field}. If the template fails, _view will be used, then id.') }}</small>
           </div>
 
@@ -697,6 +697,7 @@
           <label class="form-label" for="idxKind">{{ _('Kind') }}</label>
           <select class="form-select" id="idxKind">
             <option value="hash_index">hash_index</option>
+            <option value="date_index">date_index</option>
             <option value="text_index">text_index</option>
             <option value="text_index_full">text_index_full</option>
             <option value="trigram_index">trigram_index</option>
@@ -707,6 +708,7 @@
           <label class="form-label" for="idxKeys">{{ _('Keys') }}</label>
           <input type="text" class="form-control" id="idxKeys" placeholder="field_a|field_b">
           <small class="text-muted">{{ _('One or many _data fields separated by |') }}</small>
+          <div class="form-text">date_index: одно поле даты (YYYY-MM-DD, YYYYMMDD или ISO). Отбор «С / По» включает оба дня. Для панели отборов включите «Show in filter panel». После импорта конфигурации перестройте индекс.</div>
         </div>
         <div class="border rounded p-3 bg-light mb-3" id="idxSemanticBlock" style="display:none;">
           <div class="fw-semibold mb-2">{{ _('Semantic index') }}</div>
@@ -777,6 +779,7 @@
                 <option value="string"></option>
                 <option value="number"></option>
                 <option value="boolean"></option>
+                <option value="date"></option>
               </datalist>
               <small class="text-muted">{{ _('You can type string, number, boolean, Node(ClassName) or Dataset(DatasetName).') }}</small>
             </div>
@@ -1119,6 +1122,15 @@ document.addEventListener('DOMContentLoaded', function () {
       ngenie_server_search: document.getElementById('idxNGenieServerSearch').checked,
       async_write: document.getElementById('idxAsyncWrite').checked,
     };
+    if (item.kind === 'date_index') {
+      if (!item.keys || item.keys.includes('|')) {
+        alert('date_index: укажите одно поле даты');
+        return;
+      }
+      item.filter_type = 'date';
+      item.filter_list_enabled = false;
+      item.async_write = false;
+    }
     if (isSemanticKind()) {
       item.model = document.getElementById('idxModel').value.trim() || DEFAULT_SEMANTIC_MODEL;
       const defaults = semanticDefaults(item.model);

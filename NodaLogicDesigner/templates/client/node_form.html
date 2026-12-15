@@ -22,13 +22,9 @@
 {% endif %}
 
 <style>
-  /* Dark green button for "Save and close" */
-  .btn-save-close{
-    background-color:#0b5d1e;
-    border-color:#0b5d1e;
-    color:#fff;
-  }
-  .btn-save-close:hover{filter:brightness(0.95);}
+  .nl-movements-group > summary{cursor:pointer;padding:6px 0;border-bottom:1px solid var(--nl-border,#d7dfeb);}
+
+  /* Save and close uses the platform primary button style. */
 
 
   /* Reactive NodaLayout field.  Do not scope to #webRoot: the same layout can
@@ -40,7 +36,7 @@
   .nl-reactive-value-input:hover,.nl-reactive-value-input:focus{border-color:rgba(114,128,142,.35);background:#fff;outline:0;}
   .nl-reactive-edit{flex:0 0 auto!important;width:28px!important;height:28px!important;padding:2px!important;border:0!important;outline:0!important;box-shadow:none!important;border-radius:0!important;background:transparent!important;color:#5f6368!important;line-height:1!important;opacity:.58;pointer-events:auto;transform:scale(.96);transition:opacity .12s ease,color .12s ease,transform .12s ease;}
   .nl-reactive:hover .nl-reactive-edit,.nl-reactive:focus-within .nl-reactive-edit{opacity:.9;}
-  .nl-reactive-edit:hover,.nl-reactive-edit:focus-visible{opacity:1!important;color:#198754!important;transform:scale(1.04);background:transparent!important;box-shadow:none!important;}
+  .nl-reactive-edit:hover,.nl-reactive-edit:focus-visible{opacity:1!important;color:#234e96!important;transform:scale(1.04);background:transparent!important;box-shadow:none!important;}
   .nl-reactive-edit svg{display:block;pointer-events:none;}
   .nl-reactive-status{flex:0 0 auto;max-width:150px;font-size:.72rem;line-height:1.2;color:#6c757d;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
   .nl-reactive[data-reactive-status="error"] .nl-reactive-status{color:#b02a37;}
@@ -48,15 +44,15 @@
   .nl-reactive-error[data-nl-reactive-inline-error="1"]{margin-top:5px;padding:5px 8px;border-radius:6px;background:#ffe0e7;color:#8c2436;font-size:.78rem;line-height:1.35;white-space:pre-wrap;overflow-wrap:anywhere;}
   .nl-reactive[data-reactive-status="queued"] .nl-reactive-status,
   .nl-reactive[data-reactive-status="dirty"] .nl-reactive-status{color:#8a6d00;}
-  .nl-reactive-editor{position:relative;margin-top:7px;padding:9px;border:1px solid rgba(25,135,84,.20);border-radius:10px;background:rgba(25,135,84,.025);}
+  .nl-reactive-editor{position:relative;margin-top:7px;padding:9px;border:1px solid rgba(35,78,150,.20);border-radius:10px;background:rgba(35,78,150,.025);}
   .nl-reactive-code{width:100%;min-height:118px;resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.88rem;line-height:1.45;border:1px solid rgba(0,0,0,.16);border-radius:7px;padding:8px 10px;background:var(--bs-body-bg,#fff);color:var(--bs-body-color,#212529);}
   .nl-reactive-toolbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:7px;}
-  .nl-reactive-token-btn{border:1px solid rgba(25,135,84,.25);background:transparent;color:#146c43;border-radius:7px;padding:2px 8px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}
-  .nl-reactive-token-btn:hover{background:rgba(25,135,84,.08);}
+  .nl-reactive-token-btn{border:1px solid rgba(35,78,150,.25);background:transparent;color:#183b79;border-radius:7px;padding:2px 8px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}
+  .nl-reactive-token-btn:hover{background:rgba(35,78,150,.08);}
   .nl-reactive-suggest{position:absolute;left:9px;right:9px;z-index:30;max-height:190px;overflow:auto;background:var(--bs-body-bg,#fff);border:1px solid rgba(0,0,0,.16);border-radius:8px;box-shadow:0 8px 22px rgba(0,0,0,.12);padding:4px;}
   .nl-reactive-suggest button{display:block;width:100%;text-align:left;border:0;background:transparent;border-radius:6px;padding:5px 8px;}
-  .nl-reactive-suggest button:hover{background:rgba(25,135,84,.08);}
-  .nl-reactive-external{margin-top:7px;padding:8px;border:1px dashed rgba(25,135,84,.28);border-radius:8px;background:rgba(255,255,255,.55);}
+  .nl-reactive-suggest button:hover{background:rgba(35,78,150,.08);}
+  .nl-reactive-external{margin-top:7px;padding:8px;border:1px dashed rgba(35,78,150,.28);border-radius:8px;background:rgba(255,255,255,.55);}
   .nl-reactive-external-grid{display:grid;grid-template-columns:minmax(120px,1fr) minmax(160px,1.35fr) minmax(120px,1fr) auto;gap:6px;align-items:end;}
   .nl-reactive-external label{font-size:.72rem;color:#6c757d;display:block;margin-bottom:2px;}
   .nl-reactive-external select{width:100%;min-width:0;}
@@ -89,8 +85,8 @@
     flex-wrap:nowrap;
   }
   #webRoot .nl-extension-row.nl-extension-active{
-    background:rgba(25,135,84,.055);
-    box-shadow:inset 0 0 0 1px rgba(25,135,84,.10);
+    background:rgba(35,78,150,.055);
+    box-shadow:inset 0 0 0 1px rgba(35,78,150,.10);
   }
   #webRoot .nl-extension-row > .nl-extension-cell{
     flex:var(--nl-extension-weight,1) 1 0!important;
@@ -114,7 +110,7 @@
   #webRoot .nl-extension-cell .nl-input:focus,
   #webRoot .nl-extension-cell .nl-nodeinput-text:focus{
     outline:0!important;
-    border-bottom-color:rgba(25,135,84,.42)!important;
+    border-bottom-color:rgba(35,78,150,.42)!important;
   }
   #webRoot .nl-extension-cell .nl-label{
     flex:0 0 auto;
@@ -142,7 +138,7 @@
     opacity:.6;
   }
   #webRoot .nl-extension-cell .nl-nodeinput-btn:hover,
-  #webRoot .nl-extension-cell .nl-nodeinput-clear:hover{background:rgba(25,135,84,.08);opacity:1;}
+  #webRoot .nl-extension-cell .nl-nodeinput-clear:hover{background:rgba(35,78,150,.08);opacity:1;}
   #webRoot .nl-extension-input-line{
     display:flex;align-items:center;gap:3px;width:100%;min-width:0;
   }
@@ -150,10 +146,10 @@
   #webRoot .nl-extension-inline-open{
     flex:0 0 auto;width:30px;height:30px;padding:0;border:0;border-radius:999px;
     display:inline-flex;align-items:center;justify-content:center;
-    background:transparent;color:#198754;font-size:17px;line-height:1;text-decoration:none;
+    background:transparent;color:#234e96;font-size:17px;line-height:1;text-decoration:none;
     opacity:.68;cursor:pointer;
   }
-  #webRoot .nl-extension-inline-open:hover{background:rgba(25,135,84,.09);opacity:1;color:#146c43;}
+  #webRoot .nl-extension-inline-open:hover{background:rgba(35,78,150,.09);opacity:1;color:#183b79;}
   #webRoot .nl-extension-inline-open:disabled{opacity:.22;cursor:default;background:transparent;}
   .nl-extension-row-controls{
     position:absolute;
@@ -168,10 +164,10 @@
   .nl-extension-tool-btn,.nl-extension-bootstrap-plus{
     width:34px;height:34px;padding:0;border:0;border-radius:999px;
     display:inline-flex;align-items:center;justify-content:center;
-    background:transparent;color:#198754;font-size:25px;line-height:1;
+    background:transparent;color:#234e96;font-size:25px;line-height:1;
     user-select:none;
   }
-  .nl-extension-tool-btn:hover,.nl-extension-bootstrap-plus:hover{background:rgba(25,135,84,.10);}
+  .nl-extension-tool-btn:hover,.nl-extension-bootstrap-plus:hover{background:rgba(35,78,150,.10);}
   .nl-extension-tool-btn.nl-extension-delete-row{font-size:19px;color:#6c757d;}
   .nl-extension-tool-btn.nl-extension-delete-row:hover{background:rgba(220,53,69,.08);color:#b02a37;}
   .nl-extension-insert-bar{
@@ -188,24 +184,24 @@
     display:flex;align-items:center;justify-content:center;cursor:pointer;
     overflow:hidden;padding:8px;
   }
-  .nl-extension-picture:hover{background:rgba(25,135,84,.05);}
+  .nl-extension-picture:hover{background:rgba(35,78,150,.05);}
   .nl-ext-tags{display:flex;align-items:flex-start;gap:6px;min-height:37px;width:100%;}
   .nl-ext-tags-list{display:flex;align-items:center;gap:5px;flex-wrap:wrap;flex:1;min-width:0;}
   .nl-ext-tag-pill{display:inline-flex;align-items:center;border-radius:16px;padding:4px 10px;
-    font-size:13px;background:rgba(25,135,84,.11);color:#146c43;cursor:context-menu;touch-action:pan-y;user-select:none;}
+    font-size:13px;background:rgba(35,78,150,.11);color:#183b79;cursor:context-menu;touch-action:pan-y;user-select:none;}
   .nl-ext-tag-add{flex:0 0 32px;width:32px;height:32px;border:0;border-radius:50%;background:transparent;
-    color:#198754;display:inline-flex;align-items:center;justify-content:center;position:relative;}
-  .nl-ext-tag-add:hover{background:rgba(25,135,84,.09);}
+    color:#234e96;display:inline-flex;align-items:center;justify-content:center;position:relative;}
+  .nl-ext-tag-add:hover{background:rgba(35,78,150,.09);}
   .nl-ext-tag-plus{font-size:13px;position:absolute;bottom:-1px;right:0;font-weight:700;}
 
   .nl-extension-geotag{width:100%;min-width:0;}
   .nl-extension-geotag-value{
     display:block;width:100%;min-height:42px;padding:9px 11px;text-align:left;
-    border:1px solid rgba(25,135,84,.20);border-radius:9px;
-    background:rgba(25,135,84,.035);color:inherit;
+    border:1px solid rgba(35,78,150,.20);border-radius:9px;
+    background:rgba(35,78,150,.035);color:inherit;
     font:inherit;overflow-wrap:anywhere;cursor:pointer;
   }
-  .nl-extension-geotag-value:hover:not(:disabled){border-color:#198754;background:rgba(25,135,84,.07);}
+  .nl-extension-geotag-value:hover:not(:disabled){border-color:#234e96;background:rgba(35,78,150,.07);}
   .nl-extension-geotag-value:disabled{cursor:default;opacity:1;}
   .nl-ext-geotag-editor{min-width:min(290px,calc(100vw - 24px));}
   .nl-ext-geotag-editor .nl-ext-geotag-inputs{display:grid;grid-template-columns:1fr 1fr;gap:8px;}
@@ -215,7 +211,7 @@
 
   .nl-extension-picture-empty{
     align-items:center;justify-content:center;width:52px;height:52px;
-    border-radius:999px;background:rgba(25,135,84,.09);color:#198754;font-size:30px;
+    border-radius:999px;background:rgba(35,78,150,.09);color:#234e96;font-size:30px;
   }
 
   .nl-ext-popover{
@@ -230,7 +226,7 @@
     width:100%;padding:8px 10px;border:0;border-radius:8px;background:transparent;
     color:inherit;text-align:left;white-space:nowrap;
   }
-  .nl-ext-menu-item:hover,.nl-ext-menu-item:focus{background:rgba(25,135,84,.08);outline:0;}
+  .nl-ext-menu-item:hover,.nl-ext-menu-item:focus{background:rgba(35,78,150,.08);outline:0;}
   .nl-ext-menu-arrow{opacity:.55;font-size:.82rem;}
   .nl-ext-submenu{
     display:none;position:absolute;left:calc(100% - 2px);top:-6px;min-width:185px;
@@ -243,8 +239,8 @@
     min-width:38px;height:38px;padding:0 10px;border:0;border-radius:8px;background:transparent;
     display:inline-flex;align-items:center;justify-content:center;font-size:1rem;
   }
-  .nl-ext-option-btn:hover{background:rgba(25,135,84,.08);}
-  .nl-ext-option-btn.active{background:rgba(25,135,84,.13);color:#146c43;}
+  .nl-ext-option-btn:hover{background:rgba(35,78,150,.08);}
+  .nl-ext-option-btn.active{background:rgba(35,78,150,.13);color:#183b79;}
   .nl-ext-option-btn.nl-ext-delete{color:#b02a37;font-size:18px;}
   .nl-ext-name-editor{min-width:260px;padding:8px;}
   .nl-ext-name-editor .form-control{
@@ -253,12 +249,12 @@
   .nl-ext-name-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:8px;}
   .nl-ext-table-column-add{
     min-width:34px;height:34px;padding:0 9px;border:0;border-radius:999px;
-    background:transparent;color:#198754;font-size:20px;line-height:1;
+    background:transparent;color:#234e96;font-size:20px;line-height:1;
     display:inline-flex;align-items:center;justify-content:center;
   }
-  .nl-ext-table-column-add:hover{background:rgba(25,135,84,.10);}
+  .nl-ext-table-column-add:hover{background:rgba(35,78,150,.10);}
   .nl-ext-table-header-editable{cursor:context-menu;user-select:none;}
-  .nl-ext-table-header-editable:hover{background:rgba(25,135,84,.07);}
+  .nl-ext-table-header-editable:hover{background:rgba(35,78,150,.07);}
   .nl-ext-column-editor{min-width:270px;padding:8px;}
   .nl-ext-column-editor .form-control{
     border:0;border-bottom:1px solid rgba(0,0,0,.2);border-radius:0;box-shadow:none;padding:.45rem .25rem;
@@ -678,6 +674,12 @@
     box-shadow:0 .12rem .25rem rgba(0,0,0,.12);
   }
 
+  .nl-node-form-side{width:300px;flex:0 0 300px;position:sticky;top:12px;align-self:flex-start;}
+  .nl-projection-layout .nl-node-form-side{width:350px;flex-basis:350px;}
+  @media(max-width:700px){
+    .nl-projection-layout{flex-direction:column;}
+    .nl-projection-layout .nl-node-form-side{width:100%;flex:0 0 auto;position:static;}
+  }
   .nl-projection-settings #webRoot{
     max-height:58vh;
     overflow:auto;
@@ -757,7 +759,7 @@
   <div class="alert alert-danger"><b>Error:</b> {{ error }}</div>
 {% endif %}
 
-<div class="d-flex gap-3">
+<div class="d-flex gap-3{% if is_projection %} nl-projection-layout{% endif %}">
   {#
     IMPORTANT: the main content column is a flex item next to the right-side sticky panel.
     Flex items default to min-width:auto (min-content). When Table(table=true) is shown,
@@ -895,23 +897,27 @@
           <div class="card-body">
             <div id="nlMovementsStatus" class="text-muted small mb-3">{{ _('Open this tab to load movements.') }}</div>
             <div class="mb-4">
-              <div class="d-flex align-items-center gap-2 mb-2">
-                <h6 class="mb-0">{{ _('QuantLedger') }}</h6>
-                <span id="nlQuantLedgerCount" class="badge text-bg-light border">0</span>
-              </div>
+              <h6>{{ _('Save timing') }}</h6>
+              <div id="nlSaveTiming"></div>
+            </div>
+            <details class="nl-movements-group mb-4" open>
+              <summary class="h6 mb-2">
+                {{ _('QuantLedger') }}
+                <span id="nlQuantLedgerCount" class="badge text-bg-light border ms-1">0</span>
+              </summary>
               <div id="nlQuantLedgerMovements"></div>
-            </div>
-            <div id="nlCostGraphSection" class="mb-4" hidden>
-              <h6 class="mb-2">CostGraph</h6>
+            </details>
+            <details id="nlCostGraphSection" class="nl-movements-group mb-4" hidden open>
+              <summary class="h6 mb-2">CostGraph</summary>
               <div id="nlCostGraphMovements"></div>
-            </div>
-            <div>
-              <div class="d-flex align-items-center gap-2 mb-2">
-                <h6 class="mb-0">{{ _('Transactions') }}</h6>
-                <span id="nlTransactionCount" class="badge text-bg-light border">0</span>
-              </div>
+            </details>
+            <details class="nl-movements-group" open>
+              <summary class="h6 mb-2">
+                {{ _('Transactions') }}
+                <span id="nlTransactionCount" class="badge text-bg-light border ms-1">0</span>
+              </summary>
               <div id="nlTransactionMovements"></div>
-            </div>
+            </details>
           </div>
         </div>
       </div>
@@ -962,7 +968,7 @@
   {% if is_projection or is_print_form or print_forms_for_class %}
   {% set projection_timer = 0 %}
   {% if node_data is mapping %}{% set projection_timer = (node_data.get('_projection_timer') or 0)|float %}{% endif %}
-  <div class="nl-node-form-side" style="width:300px; flex:0 0 300px; flex-shrink:0; position:sticky; top:12px; align-self:flex-start;">
+  <div class="nl-node-form-side">
     <div>
       {% if is_projection and layout_html %}
         <div class="card mb-3 nl-projection-settings">
@@ -1556,6 +1562,18 @@ function nlMovementKV(label, value, pre=false){
   return `<div class="row g-1 mb-1"><div class="col-md-3 text-muted small">${escapeHtml(label)}</div><div class="col-md-9 ${pre ? 'font-monospace small' : ''}" style="white-space:${pre ? 'pre-wrap' : 'normal'}; overflow-wrap:anywhere;">${escapeHtml(text)}</div></div>`;
 }
 
+function nlRenderSaveTiming(timing){
+  const el = document.getElementById('nlSaveTiming');
+  if (!el) return;
+  if (!timing) { el.textContent = {{ _('No save timing recorded yet. Save this node to collect timings.')|tojson }}; return; }
+  const rows = [...(timing.spans || [])].sort((a,b) => a.path.join(' / ').localeCompare(b.path.join(' / ')));
+  el.innerHTML = `<div class="mb-2">${escapeHtml(new Date(timing.at).toLocaleString())} · <strong>${Number(timing.total_ms).toFixed(1)} ms</strong> · ${timing.ok ? {{ _('Success')|tojson }} : {{ _('Failed')|tojson }}}</div>` +
+    `<details class="nl-movements-group"><summary class="h6 mb-2">{{ _('Stage') }}</summary>` +
+    `<div class="text-muted small mb-2">{{ _('Nested times are included in their parent. Self time excludes measured child calls.') }}</div>` +
+    `<div class="table-responsive"><table class="table table-sm"><thead><tr><th>{{ _('Stage') }}</th><th>{{ _('Calls') }}</th><th>ms</th><th>{{ _('Self, ms') }}</th></tr></thead><tbody>` +
+    rows.map(r => `<tr><td>${escapeHtml(r.path.join(' / '))}</td><td>${Number(r.calls)}</td><td>${Number(r.ms).toFixed(1)}</td><td>${Number(r.self_ms).toFixed(1)}</td></tr>`).join('') + '</tbody></table></div></details>';
+}
+
 function nlRenderQuantMovements(section){
   const host = document.getElementById('nlQuantLedgerMovements');
   const count = document.getElementById('nlQuantLedgerCount');
@@ -1674,6 +1692,7 @@ async function nlLoadMovements(force=true){
     if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
     if (data.job) data = await nlResolveBackgroundEventResponse(data);
     if (!data || data.ok !== true) throw new Error((data && data.error) || NL_MOVEMENTS_I18N.loadError);
+    nlRenderSaveTiming(data.save_timing);
     nlRenderQuantMovements(data.quant_ledger || {});
     nlRenderCostGraph(data.cost_graph);
     nlRenderTransactionMovements(data.transactions || {});
@@ -2535,11 +2554,13 @@ function nlRefreshBoundInputs(opts){
       if (el.tagName === 'SELECT') {
         const sv = (v == null) ? '' : String(v);
         if (el.value !== sv) el.value = sv;
+        if (el.closest('.nl-toggle-group')) nlSyncToggle(el);
       } else if (el.type === 'checkbox') {
         const b = !!v;
         if (!!el.checked !== b) el.checked = b;
       } else {
-        const sv = (v == null) ? '' : String(v);
+        let sv = (v == null) ? '' : String(v);
+        if (el.matches('.nl-period-date') && /^\d{4}-\d{2}-\d{2}/.test(sv)) sv = sv.slice(0, 10);
         if (el.value !== sv) el.value = sv;
       }
     } catch(_) {}
@@ -3340,20 +3361,14 @@ async function fireOnClickWeb(payload, target_class = "", target_node = "", opti
   }
 
   
-  if (j && j.layout_html !== undefined) {
-    const root = document.getElementById("webRoot");
-    if (root) {
-      nlReplaceLayoutHtml(root, j.layout_html);
-          try { nlRefreshUI(); } catch(_) {}
-    }
-  }
 
   
   if (
     j.node_data && typeof j.node_data === "object" &&
-    j.handled &&
-    String(j.handled.class_name || "") === String(CLASS_NAME) &&
-    String(j.handled.node_id || "") === String(NODE_ID)
+    ((SECTION_FORM_MODE && !target_class && !target_node) ||
+      (j.handled &&
+       String(j.handled.class_name || "") === String(CLASS_NAME) &&
+       String(j.handled.node_id || "") === String(NODE_ID)))
   ) {
     //try { _data = JSON.parse(JSON.stringify(j.node_data || {})); }
     //catch(_){ _data = j.node_data || {}; }
@@ -3366,6 +3381,14 @@ async function fireOnClickWeb(payload, target_class = "", target_node = "", opti
     } catch(_){}
     _data = base;
 
+  }
+
+  if (j && j.layout_html !== undefined) {
+    const root = document.getElementById("webRoot");
+    if (root) {
+      nlReplaceLayoutHtml(root, j.layout_html);
+          try { nlRefreshUI(); } catch(_) {}
+    }
   }
 
   try { await nlRunLocalPostNodaScript("onInputWeb", payload || {}); } catch(_){}
@@ -3525,6 +3548,7 @@ function renderHtmlProjection(payload){
   if (!root) return;
   const header = String(payload.header || '').trim();
   root.innerHTML = `${header ? `<div class="nl-html-projection-header fw-semibold">${escapeHtml(header)}</div>` : ''}<div class="nl-html-projection-body">${payload.html || ''}</div>`;
+
 }
 async function loadHtmlProjection(options){
   if (!IS_PROJECTION || !['html_projection','html','HTML'].includes(PROJECTION_TYPE)) return;
@@ -4488,7 +4512,9 @@ function bindClicks() {
       const depth = Number(row.dataset.nlRowDepth || 0);
       const collapse = treeToggle.getAttribute('aria-expanded') !== 'false';
       treeToggle.setAttribute('aria-expanded', collapse ? 'false' : 'true');
-      treeToggle.setAttribute('title', collapse ? 'Развернуть' : 'Свернуть');
+      treeToggle.setAttribute('title', collapse
+        ? (treeToggle.dataset.nlExpandTitle || {{ ('Развернуть' if client_ui_lang|default('en') == 'ru' else 'Expand')|tojson }})
+        : (treeToggle.dataset.nlCollapseTitle || {{ ('Свернуть' if client_ui_lang|default('en') == 'ru' else 'Collapse')|tojson }}));
       treeToggle.textContent = collapse ? '▸' : '▾';
       let next = row.nextElementSibling;
       while (next && next.matches('tr[data-nl-row-id]')) {
@@ -4650,6 +4676,27 @@ function bindClicks() {
 }
 bindClicks();
 
+// Keep the segmented control backed by a select so it follows Spinner's
+// existing binding, events and _view/_data semantics.
+function nlSyncToggle(select){
+  const group = select && select.closest('.nl-toggle-group');
+  if (!group) return;
+  group.querySelectorAll('[data-nl-toggle-value]').forEach(button => {
+    button.setAttribute('aria-pressed', String(button.dataset.nlToggleValue === select.value));
+  });
+}
+function nlPeriodDates(preset){
+  const today = new Date(), from = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  const to = new Date(from);
+  if (preset === 'all') return ['', ''];
+  if (preset === 'week') { from.setDate(from.getDate() - (from.getDay() + 6) % 7); to.setTime(from.getTime()); to.setDate(to.getDate()+6); }
+  else if (preset === 'month') { from.setDate(1); to.setFullYear(from.getFullYear(), from.getMonth()+1, 0); }
+  else if (preset === 'quarter') { from.setMonth(Math.floor(from.getMonth()/3)*3, 1); to.setFullYear(from.getFullYear(), from.getMonth()+3, 0); }
+  else if (preset === 'year') { from.setMonth(0, 1); to.setFullYear(from.getFullYear(), 11, 31); }
+  const iso = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  return [iso(from), iso(to)];
+}
+
 function bindInputs(){
   const root = document.getElementById("webRoot");
   if(!root) return;
@@ -4657,6 +4704,39 @@ function bindInputs(){
   // Delegated input/change handling (works inside any container and after re-render)
   if (root.__nlInputsBound) return;
   root.__nlInputsBound = true;
+  root.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-nl-toggle-value]');
+    if (!button || !root.contains(button) || IS_READ_ONLY) return;
+    const select = button.closest('.nl-toggle-group').querySelector('select[data-path]');
+    if (!select || select.disabled || select.value === button.dataset.nlToggleValue) return;
+    select.value = button.dataset.nlToggleValue;
+    nlSyncToggle(select);
+    select.dispatchEvent(new Event('change', {bubbles:true}));
+  });
+  root.addEventListener('change', async (event) => {
+    const select = event.target;
+    if (select.matches('.nl-toggle-group select[data-path]')) nlSyncToggle(select);
+    if (!select.matches('.nl-period-preset') || IS_READ_ONLY || !select.value) return;
+    const inputs = select.closest('.nl-period').querySelectorAll('input[data-nl-date]');
+    if (inputs.length !== 2 || inputs[0].disabled || inputs[1].disabled) return;
+    const values = nlPeriodDates(select.value);
+    select.value = '';
+    const row = select.closest('[data-nl-inline-node-row="1"]');
+    if (row) {
+      const data = inlineNodeRowData(row);
+      inputs.forEach((input, i) => { input.value = values[i]; setByPath(data, input.dataset.path, values[i]); });
+      row.dataset.nlInlineNodeData = JSON.stringify(data);
+      await saveInlineNodeRow(row);
+      return;
+    }
+    // Update both fields before emitting events, so each handler sees a complete period.
+    const changed = [];
+    inputs.forEach((input, i) => {
+      if (input.value !== values[i]) { input.value = values[i]; const payload = updateLocalDataFromElement(input); if (payload) changed.push(payload); }
+    });
+    const both = changed.flatMap(p => [{path:p.path,value:p.value}, ...(p.extra || [])]);
+    for (const payload of changed) { payload.extra = both; await fireOnInputWeb(payload); }
+  });
 
   const handle = (el, kind) => {
     if (!el) return;
@@ -6022,7 +6102,39 @@ function nlInitExtensionEditor(){
 }
 
 
+let nlSaveInProgress = false;
+window.addEventListener('beforeunload',event=>{
+  if(nlSaveInProgress){event.preventDefault();event.returnValue='';}
+});
 async function doSave(){
+  if(nlSaveInProgress) return false;
+  nlSaveInProgress=true;window.nlNodeSaving=true;
+  const buttons=['btnSave','btnSaveClose','btnClose','btnDelete','btnRegister'].map(id=>document.getElementById(id)).filter(Boolean);
+  const states=buttons.map(b=>b.disabled);
+  const overlay=document.getElementById('nlRunProgressOverlay');
+  // Keep the existing runProgress overlay, but do not invent a completion percentage.
+  const bar=document.getElementById('nlRunProgressBar');
+  const progress=bar?.parentElement;
+  const oldHidden=progress?.hidden;
+  const previousFocus=document.activeElement;
+  buttons.forEach(b=>b.disabled=true);
+  nlRunProgressStart();
+  nlRunProgressUpdate({text:{{ ('Сохранение…' if client_ui_lang|default('en') == 'ru' else 'Saving…')|tojson }}});
+  if(progress)progress.hidden=true;
+  // The overlay lives inside the container; mark its siblings inert instead.
+  const blocked=overlay?.parentElement?Array.from(overlay.parentElement.children).filter(el=>el!==overlay&&el.tagName!=='SCRIPT'&&el.tagName!=='STYLE'):[];
+  const inertStates=blocked.map(el=>el.inert);
+  blocked.forEach(el=>el.inert=true);
+  try {return await nlSaveImpl();}
+  finally {
+    blocked.forEach((el,i)=>el.inert=inertStates[i]);
+    buttons.forEach((b,i)=>b.disabled=states[i]);
+    if(progress)progress.hidden=oldHidden;
+    nlRunProgressStop();nlSaveInProgress=false;window.nlNodeSaving=false;
+    try{previousFocus?.focus({preventScroll:true})}catch(_){}
+  }
+}
+async function nlSaveImpl(){
   //fireOnClickWeb({listener:"btnSave"});
   setSideStatus("saving...");
   let data = {};
@@ -6147,6 +6259,7 @@ async function doDelete(){
 }
 
 function doClose(){
+  if(nlSaveInProgress)return;
   fireOnClickWeb({listener:"btnClose"});
   nlFinishNodeFormClose();
 }

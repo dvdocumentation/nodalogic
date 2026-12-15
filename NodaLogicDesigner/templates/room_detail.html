@@ -225,13 +225,19 @@ function updateUsersTable(users) {
             '{{ _("Unknown") }}';
         
         const userName = user.email || user.user || user.username || '{{ _("Anonymous") }}';
+        const escapeText = value => {
+            const element = document.createElement('span');
+            element.textContent = String(value);
+            return element.innerHTML;
+        };
+        const device = user.device_model ? `<br><small class="text-muted">${escapeText(user.device_model)}</small>` : '';
         
         html += `
         <tr>
             <td>${index + 1}</td>
             <td>
                 <i class="bi bi-person-circle me-2"></i>
-                <strong>${userName}</strong>
+                <strong>${escapeText(userName)}</strong>${device}
             </td>
             <td>
                 <small>${connectionTime}</small>

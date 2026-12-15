@@ -130,15 +130,15 @@
                         </div>
                         <div class="card-body">
                             <div class="alert alert-light border small">
-                              nGenie Code работает только с текущей конфигурацией. Блокировка обычного редактирования/выгрузки управляется константой NGENIE_CODE_LOCK_ENABLED в editor_routes.py.
+                              {{ _("nGenie Code работает только с текущей конфигурацией. Блокировка обычного редактирования/выгрузки управляется константой NGENIE_CODE_LOCK_ENABLED в editor_routes.py.") }}
                             </div>
 
                             <div class="d-flex justify-content-between align-items-center mb-2">
-                              <div class="small text-muted">История чата хранится для этой конфигурации.</div>
-                              <button type="button" class="btn btn-sm btn-outline-secondary" id="ngenieCodeNewChatBtn">Новый чат</button>
+                              <div class="small text-muted">{{ _("История чата хранится для этой конфигурации.") }}</div>
+                              <button type="button" class="btn btn-sm btn-outline-secondary" id="ngenieCodeNewChatBtn">{{ _("Новый чат") }}</button>
                             </div>
                             <div id="ngenieCodeChat" class="ngenie-chat-box mb-3">
-                              <div class="ngenie-msg ngenie-msg-bot">Загружаю историю чата...</div>
+                              <div class="ngenie-msg ngenie-msg-bot">{{ _("Загружаю историю чата...") }}</div>
                             </div>
 
                             <form id="aiGeneratorForm" enctype="multipart/form-data">
@@ -146,7 +146,7 @@
                                 <div class="mb-3">
                                     <label for="aiPrompt" class="form-label">Prompt for nGenie Code</label>
                                     <textarea class="form-control" id="aiPrompt" rows="6"
-                                            placeholder="Например: добавь документ Заказ с табличной частью товаров, заполни nGenie role/prompt/description и сделай обработчики проведения"></textarea>
+                                            placeholder="{{ _("Например: добавь документ Заказ с табличной частью товаров, заполни nGenie role/prompt/description и сделай обработчики проведения") }}"></textarea>
                                 </div>
                                 <div class="mb-3">
                                   <label for="ngenieCodeAttachments" class="form-label">{{ _('Attachments') }}</label>
@@ -155,7 +155,7 @@
                                 </div>
                                 <div class="form-check mb-3">
                                   <input class="form-check-input" type="checkbox" id="ngenieCodeWriteInstruction">
-                                  <label class="form-check-label" for="ngenieCodeWriteInstruction">Написать инструкцию по полученной/текущей конфигурации</label>
+                                  <label class="form-check-label" for="ngenieCodeWriteInstruction">{{ _("Написать инструкцию по полученной/текущей конфигурации") }}</label>
                                 </div>
 
                                 <div class="d-flex flex-wrap gap-2 align-items-center ngenie-code-actions">
@@ -163,10 +163,10 @@
                                       <i class="bi bi-magic"></i> Run nGenie Code
                                   </button>
                                   <button type="button" class="btn btn-outline-secondary" id="ngenieCodeInstructionBtn">
-                                      <i class="bi bi-journal-text"></i> Написать инструкцию
+                                      <i class="bi bi-journal-text"></i> {{ _("Написать инструкцию") }}
                                   </button>
                                   <button type="button" class="btn btn-outline-secondary" id="ngenieCodeExampleBtn">
-                                      <i class="bi bi-lightbulb"></i> Сгенерировать пример
+                                      <i class="bi bi-lightbulb"></i> {{ _("Сгенерировать пример") }}
                                   </button>
 
                                   <button type="button" class="btn btn-outline-secondary" id="aiGenerateLayoutBtn">
@@ -186,8 +186,8 @@
                                 <pre id="aiGeneratorError" class="mt-2 text-danger" style="white-space: pre-wrap; display:none;"></pre>
                             </div>
                             <div class="mt-3 d-flex flex-wrap gap-2">
-                              {% if config.ngenie_code_instruction %}<a class="btn btn-sm btn-outline-primary" href="{{ url_for('ngenie_code_document', uid=config.uid, kind='instruction') }}" target="_blank">Открыть инструкцию</a>{% endif %}
-                              {% if config.ngenie_code_example %}<a class="btn btn-sm btn-outline-primary" href="{{ url_for('ngenie_code_document', uid=config.uid, kind='example') }}" target="_blank">Открыть пример</a>{% endif %}
+                              {% if config.ngenie_code_instruction %}<a class="btn btn-sm btn-outline-primary" href="{{ url_for('ngenie_code_document', uid=config.uid, kind='instruction') }}" target="_blank">{{ _("Открыть инструкцию") }}</a>{% endif %}
+                              {% if config.ngenie_code_example %}<a class="btn btn-sm btn-outline-primary" href="{{ url_for('ngenie_code_document', uid=config.uid, kind='example') }}" target="_blank">{{ _("Открыть пример") }}</a>{% endif %}
                             </div>
                         </div>
                     </div>
@@ -199,7 +199,7 @@
                         </div>
                         <div class="card-body">
                             <p class="text-muted">
-                                Старый AI-generator оставлен ниже для сравнения и отладки. Он не использует папку ngenie_code/instructions и работает по прежней схеме.
+                                {{ _("Старый AI-generator оставлен ниже для сравнения и отладки. Он не использует папку ngenie_code/instructions и работает по прежней схеме.") }}
                             </p>
 
                             <form id="oldAiGeneratorForm">
@@ -210,14 +210,14 @@
                                         <option value="lmstudio">LM Studio (local)</option>
                                     </select>
                                     <div class="form-text">
-                                        Этот блок принудительно отправляет old_ai=1 и не подменяется nGenie Code.
+                                        {{ _("Этот блок принудительно отправляет old_ai=1 и не подменяется nGenie Code.") }}
                                     </div>
                                 </div>
 
                                 <div class="mb-3">
                                     <label for="oldAiPrompt" class="form-label">Prompt for old AI-generator</label>
                                     <textarea class="form-control" id="oldAiPrompt" rows="5"
-                                            placeholder="Например: добавь класс Order с полями..."></textarea>
+                                            placeholder="{{ _("Например: добавь класс Order с полями...") }}"></textarea>
                                 </div>
 
                                 <button type="submit" class="btn btn-outline-primary" id="oldAiGenerateBtn">
@@ -406,13 +406,13 @@
                             <div class="col-12">
                                 {% if ngenie_code_lock_enabled and config.ngenie_code_locked %}
                                 <div class="alert alert-warning mb-2">
-                                    <strong>nGenie Code:</strong> конфигурация заблокирована для обычного редактирования, импорта/экспорта и сохранения из репозитория. Изменения нужно делать через вкладку nGenie Code.
+                                    <strong>nGenie Code:</strong> {{ _("конфигурация заблокирована для обычного редактирования, импорта/экспорта и сохранения из репозитория. Изменения нужно делать через вкладку nGenie Code.") }}
                                 </div>
                                 {% endif %}
                                 {% if config.ngenie_code_instruction or config.ngenie_code_example %}
                                 <div class="d-flex flex-wrap gap-2">
-                                    {% if config.ngenie_code_instruction %}<a class="btn btn-sm btn-outline-primary" href="{{ url_for('ngenie_code_document', uid=config.uid, kind='instruction') }}" target="_blank">Открыть инструкцию nGenie Code</a>{% endif %}
-                                    {% if config.ngenie_code_example %}<a class="btn btn-sm btn-outline-primary" href="{{ url_for('ngenie_code_document', uid=config.uid, kind='example') }}" target="_blank">Открыть пример nGenie Code</a>{% endif %}
+                                    {% if config.ngenie_code_instruction %}<a class="btn btn-sm btn-outline-primary" href="{{ url_for('ngenie_code_document', uid=config.uid, kind='instruction') }}" target="_blank">{{ _("Открыть инструкцию nGenie Code") }}</a>{% endif %}
+                                    {% if config.ngenie_code_example %}<a class="btn btn-sm btn-outline-primary" href="{{ url_for('ngenie_code_document', uid=config.uid, kind='example') }}" target="_blank">{{ _("Открыть пример nGenie Code") }}</a>{% endif %}
                                 </div>
                                 {% endif %}
                             </div>
@@ -443,7 +443,7 @@
                                     <button type="button" class="btn btn-secondary" disabled>
                                         <i class="bi bi-lock"></i> {{ _('Download disabled') }}
                                     </button>
-                                    <div class="form-text">nGenie Code запрещает выгрузку конфигурации.</div>
+                                    <div class="form-text">{{ _("nGenie Code запрещает выгрузку конфигурации.") }}</div>
                                     {% else %}
                                     <a href="{{ url_for('export_config', uid=config.uid) }}" class="btn btn-primary">
                                         <i class="bi bi-download"></i> {{ _('Download configuration') }}
@@ -457,7 +457,7 @@
                                     <button type="button" class="btn btn-secondary" disabled>
                                         <i class="bi bi-lock"></i> {{ _('Upload disabled') }}
                                     </button>
-                                    <div class="form-text">nGenie Code запрещает перезапись через импорт.</div>
+                                    <div class="form-text">{{ _("nGenie Code запрещает перезапись через импорт.") }}</div>
                                     {% else %}
                                     <form method="POST" action="{{ url_for('import_config', uid=config.uid) }}" enctype="multipart/form-data">
                                         <input type="hidden" name="active_tab" id="activeTabImport">
@@ -2670,7 +2670,7 @@ document.addEventListener('DOMContentLoaded', function () {
             left = (parts[0] || '').trim();
             type = (parts[1] || 'text').trim().toLowerCase();
         }
-        let caption = left || ('Поле ' + (index + 1));
+        let caption = left || ({{ _("Поле ")|tojson }} + (index + 1));
         let id = 'field_' + (index + 1);
         if (left.includes('|')) {
             const parts = left.split('|');
@@ -2775,7 +2775,7 @@ document.addEventListener('DOMContentLoaded', function () {
             sel.dataset.qField = field.id;
             const empty = document.createElement('option');
             empty.value = '';
-            empty.textContent = 'Выберите...';
+            empty.textContent = {{ _("Выберите...")|tojson }};
             sel.appendChild(empty);
             options.forEach((opt, oi) => {
                 const o = document.createElement('option');
@@ -2867,7 +2867,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 card.appendChild(desc);
             }
             const qSaved = (answerState && typeof answerState === 'object') ? (answerState[qid] || {}) : {};
-            (q.fields || ['Ответ|answer: text']).forEach((field, fi) => {
+            (q.fields || [{{ _("Ответ|answer: text")|tojson }}]).forEach((field, fi) => {
                 const nf = normalizeQuestionField(field, fi);
                 renderQuestionField(card, qid, field, fi, onQuestionChange, qSaved[nf.id]);
             });
@@ -2912,7 +2912,7 @@ document.addEventListener('DOMContentLoaded', function () {
         }
         rows.reverse();
         if (!rows.length) {
-            appendNGenieMessage('bot', 'Опишите, что нужно изменить в текущей конфигурации. Можно приложить документы с требованиями.');
+            appendNGenieMessage('bot', {{ _("Опишите, что нужно изменить в текущей конфигурации. Можно приложить документы с требованиями.")|tojson }});
             return;
         }
         rows.forEach(m => {
@@ -2945,7 +2945,7 @@ document.addEventListener('DOMContentLoaded', function () {
         const total = Math.max(0, Math.floor(ms / 1000));
         const m = Math.floor(total / 60);
         const s = total % 60;
-        return m > 0 ? (m + ' мин ' + String(s).padStart(2, '0') + ' сек') : (s + ' сек');
+        return m > 0 ? (m + {{ _(" мин ")|tojson }} + String(s).padStart(2, '0') + {{ _(" сек")|tojson }}) : (s + {{ _(" сек")|tojson }});
     }
 
     function stopProgress() {
@@ -2961,13 +2961,13 @@ document.addEventListener('DOMContentLoaded', function () {
         aiProgressStartedAt = Date.now();
         if (statusEl) {
             statusEl.classList.add('ngenie-working');
-            statusEl.innerHTML = '<span class="ngenie-pulse-dot"></span>' + (statusText || baseText || 'nGenie Code работает...');
+            statusEl.innerHTML = '<span class="ngenie-pulse-dot"></span>' + (statusText || baseText || {{ _("nGenie Code работает...")|tojson }});
         }
         const update = () => {
             const elapsed = formatElapsed(Date.now() - aiProgressStartedAt);
-            const text = (baseText || 'nGenie Code работает...') + '\nПрошло: ' + elapsed + '. Окно можно не трогать, запрос еще выполняется.';
+            const text = (baseText || {{ _("nGenie Code работает...")|tojson }}) + {{ _("\nПрошло: ")|tojson }} + elapsed + {{ _(". Окно можно не трогать, запрос еще выполняется.")|tojson }};
             if (messageEl) messageEl.textContent = text;
-            if (statusEl) statusEl.innerHTML = '<span class="ngenie-pulse-dot"></span>' + (statusText || 'nGenie Code работает...') + ' · ' + elapsed;
+            if (statusEl) statusEl.innerHTML = '<span class="ngenie-pulse-dot"></span>' + (statusText || {{ _("nGenie Code работает...")|tojson }}) + ' · ' + elapsed;
         };
         update();
         aiProgressTimer = setInterval(update, 10000);
@@ -2985,7 +2985,7 @@ document.addEventListener('DOMContentLoaded', function () {
                     generateBtn.dataset.originalWidth = String(Math.ceil(generateBtn.getBoundingClientRect().width));
                 }
                 generateBtn.style.width = generateBtn.dataset.originalWidth + 'px';
-                generateBtn.innerHTML = '<span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span class="visually-hidden">' + (label || 'Выполняется...') + '</span>';
+                generateBtn.innerHTML = '<span class="spinner-border spinner-border-sm" aria-hidden="true"></span><span class="visually-hidden">' + (label || {{ _("Выполняется...")|tojson }}) + '</span>';
             } else if (generateBtn.dataset.originalHtml) {
                 generateBtn.innerHTML = generateBtn.dataset.originalHtml;
                 generateBtn.style.width = '';
@@ -3013,11 +3013,11 @@ document.addEventListener('DOMContentLoaded', function () {
         statusEl.textContent = prefix || 'Request error';
         errorEl.style.display = 'block';
         errorEl.textContent = text || '';
-        appendNGenieMessage('bot', text || 'Ошибка запроса');
+        appendNGenieMessage('bot', text || {{ _("Ошибка запроса")|tojson }});
     }
 
     function questionAnswersToText(questions, answers) {
-        const lines = ['Ответы на уточняющие вопросы:'];
+        const lines = [{{ _("Ответы на уточняющие вопросы:")|tojson }}];
         (questions || []).forEach((q, qi) => {
             const qid = q.id || ('q_' + (qi + 1));
             lines.push('- ' + (q.text || q.question || qid));
@@ -3044,15 +3044,15 @@ document.addEventListener('DOMContentLoaded', function () {
 
     function handleQuestionAnswerResponse(data, pendingMsg, resume) {
         if (Array.isArray(data.ngenie_code_questions) && data.ngenie_code_questions.length) {
-            if (pendingMsg) pendingMsg.textContent = data.message || 'Нужно уточнить еще несколько данных';
-            appendNGenieQuestions(data.message || 'Нужно уточнить еще несколько данных', data.ngenie_code_questions, '', data.answers || {});
+            if (pendingMsg) pendingMsg.textContent = data.message || {{ _("Нужно уточнить еще несколько данных")|tojson }};
+            appendNGenieQuestions(data.message || {{ _("Нужно уточнить еще несколько данных")|tojson }}, data.ngenie_code_questions, '', data.answers || {});
             return;
         }
         const ptype = String(data.plan_type || data.type || '').toLowerCase();
         if (ptype === 'generate' && data.generate_prompt) {
             if (pendingMsg) {
                 pendingMsg.__ngenieGenerationStarted = true;
-                pendingMsg.textContent = data.message || 'Начинаю генерацию конфигурации по утвержденному решению.';
+                pendingMsg.textContent = data.message || {{ _("Начинаю генерацию конфигурации по утвержденному решению.")|tojson }};
             }
             fetch(aiGenerateUrl, {
                 method: 'POST',
@@ -3093,7 +3093,7 @@ document.addEventListener('DOMContentLoaded', function () {
         }
         if (resume) {
             stopProgress();
-            const msg = data.message || 'План решения обновлен.';
+            const msg = data.message || {{ _("План решения обновлен.")|tojson }};
             statusEl.textContent = msg;
             if (pendingMsg) pendingMsg.textContent = msg;
         }
@@ -3108,9 +3108,9 @@ document.addEventListener('DOMContentLoaded', function () {
             appendNGenieMessage('user', prompt);
             errorEl.style.display = 'none';
             errorEl.textContent = '';
-            pendingMsg = appendNGenieMessage('bot', 'Ответы сохранены. Продолжаю план решения.');
-            setBusy(true, 'nGenie Code работает...');
-            startProgress(pendingMsg, 'Ответы сохранены. Выполняю следующую строку plan.py.', 'nGenie Code работает');
+            pendingMsg = appendNGenieMessage('bot', {{ _("Ответы сохранены. Продолжаю план решения.")|tojson }});
+            setBusy(true, {{ _("nGenie Code работает...")|tojson }});
+            startProgress(pendingMsg, {{ _("Ответы сохранены. Выполняю следующую строку plan.py.")|tojson }}, {{ _("nGenie Code работает")|tojson }});
         }
         function postQuestionAnswersTo(url, asChatFallback) {
             const body = asChatFallback ? {
@@ -3166,12 +3166,12 @@ document.addEventListener('DOMContentLoaded', function () {
     if (newChatBtn) {
         newChatBtn.addEventListener('click', function () {
             if (aiRequestInProgress) return;
-            if (!confirm('Очистить историю nGenie Code для этой конфигурации?')) return;
+            if (!confirm({{ _("Очистить историю nGenie Code для этой конфигурации?")|tojson }})) return;
             fetch(ngenieNewChatUrl, { method: 'POST', headers: { 'Accept': 'application/json' } })
                 .then(async res => ({ ok: res.ok, data: await readJsonResponse(res) }))
                 .then(({ ok, data }) => {
                     if (ok && data.status === 'ok') renderNGenieHistory(data.messages || []);
-                    else showError(data.message || 'Не удалось очистить чат', 'nGenie Code error');
+                    else showError(data.message || {{ _("Не удалось очистить чат")|tojson }}, 'nGenie Code error');
                 })
                 .catch(err => showError(err.message, 'Request error'));
         });
@@ -3187,7 +3187,7 @@ document.addEventListener('DOMContentLoaded', function () {
             return;
         }
 
-        statusEl.textContent = isNGenieCode ? 'nGenie Code выполняет запрос...' : 'Submitting a request to LLM...';
+        statusEl.textContent = isNGenieCode ? {{ _("nGenie Code выполняет запрос...")|tojson }} : 'Submitting a request to LLM...';
         errorEl.style.display = 'none';
         errorEl.textContent = '';
 
@@ -3198,17 +3198,17 @@ document.addEventListener('DOMContentLoaded', function () {
 
         appendNGenieMessage('user', prompt);
         const pendingMsg = appendNGenieMessage('bot', isNGenieCode
-            ? 'Запрос отправлен. nGenie Code анализирует конфигурацию и инструкции. Это может занять некоторое время.'
-            : 'Запрос отправлен. Жду ответ LLM...');
+            ? {{ _("Запрос отправлен. nGenie Code анализирует конфигурацию и инструкции. Это может занять некоторое время.")|tojson }}
+            : {{ _("Запрос отправлен. Жду ответ LLM...")|tojson }});
 
         // Очищаем поле сразу после переноса запроса в чат, чтобы было видно, что сообщение принято.
         promptInput.value = '';
         promptInput.dispatchEvent(new Event('input', { bubbles: true }));
-        setBusy(true, isNGenieCode ? 'nGenie Code работает...' : 'Generating...');
+        setBusy(true, isNGenieCode ? {{ _("nGenie Code работает...")|tojson }} : 'Generating...');
         startProgress(pendingMsg, isNGenieCode
-            ? 'Запрос отправлен. nGenie Code анализирует конфигурацию, инструкции, генерирует patch и валидирует результат.'
-            : 'Запрос отправлен. Жду ответ LLM...',
-            isNGenieCode ? 'nGenie Code работает' : 'AI generator работает');
+            ? {{ _("Запрос отправлен. nGenie Code анализирует конфигурацию, инструкции, генерирует patch и валидирует результат.")|tojson }}
+            : {{ _("Запрос отправлен. Жду ответ LLM...")|tojson }},
+            isNGenieCode ? {{ _("nGenie Code работает")|tojson }} : {{ _("AI generator работает")|tojson }});
 
         let fetchOptions;
         if (isNGenieCode) {
@@ -3242,9 +3242,9 @@ document.addEventListener('DOMContentLoaded', function () {
             const msg = data.message || 'Configuration updated';
             statusEl.textContent = msg;
             if (pendingMsg) {
-                pendingMsg.textContent = msg + (data.instruction_url ? '\nИнструкция создана и прикреплена к конфигурации.' : '');
+                pendingMsg.textContent = msg + (data.instruction_url ? {{ _("\nИнструкция создана и прикреплена к конфигурации.")|tojson }} : '');
             } else {
-                appendNGenieMessage('bot', msg + (data.instruction_url ? '\nИнструкция создана и прикреплена к конфигурации.' : ''));
+                appendNGenieMessage('bot', msg + (data.instruction_url ? {{ _("\nИнструкция создана и прикреплена к конфигурации.")|tojson }} : ''));
             }
             if (attachmentsInput) attachmentsInput.value = '';
             if (Array.isArray(data.ngenie_code_questions) && data.ngenie_code_questions.length) {
@@ -3274,18 +3274,18 @@ document.addEventListener('DOMContentLoaded', function () {
     function runNGenieDocEndpoint(kind) {
         if (aiRequestInProgress) return;
         const prompt = (promptInput.value || '').trim();
-        statusEl.textContent = kind === 'instruction' ? 'nGenie Code пишет инструкцию...' : 'nGenie Code генерирует пример...';
+        statusEl.textContent = kind === 'instruction' ? {{ _("nGenie Code пишет инструкцию...")|tojson }} : {{ _("nGenie Code генерирует пример...")|tojson }};
         errorEl.style.display = 'none';
         errorEl.textContent = '';
         const url = kind === 'instruction' ? ngenieInstructionUrl : ngenieExampleUrl;
-        setBusy(true, kind === 'instruction' ? 'Пишу инструкцию...' : 'Генерирую пример...');
+        setBusy(true, kind === 'instruction' ? {{ _("Пишу инструкцию...")|tojson }} : {{ _("Генерирую пример...")|tojson }});
         const pendingMsg = appendNGenieMessage('bot', kind === 'instruction'
-            ? 'Пишу инструкцию по текущей конфигурации...'
-            : 'Генерирую пример по текущей конфигурации...');
+            ? {{ _("Пишу инструкцию по текущей конфигурации...")|tojson }}
+            : {{ _("Генерирую пример по текущей конфигурации...")|tojson }});
         startProgress(pendingMsg, kind === 'instruction'
-            ? 'nGenie Code пишет инструкцию по текущей конфигурации.'
-            : 'nGenie Code генерирует пример по текущей конфигурации.',
-            kind === 'instruction' ? 'Пишу инструкцию' : 'Генерирую пример');
+            ? {{ _("nGenie Code пишет инструкцию по текущей конфигурации.")|tojson }}
+            : {{ _("nGenie Code генерирует пример по текущей конфигурации.")|tojson }},
+            kind === 'instruction' ? {{ _("Пишу инструкцию")|tojson }} : {{ _("Генерирую пример")|tojson }});
         fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
@@ -3354,9 +3354,9 @@ document.addEventListener('DOMContentLoaded', function () {
         if (btn) {
             btn.dataset.originalHtml = btn.dataset.originalHtml || btn.innerHTML;
             btn.disabled = true;
-            btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1" aria-hidden="true"></span>AI generator (old) работает...';
+            btn.innerHTML = {{ _("<span class=\"spinner-border spinner-border-sm me-1\" aria-hidden=\"true\"></span>AI generator (old) работает...")|tojson }};
         }
-        if (statusEl) statusEl.textContent = 'Old AI-generator отправил запрос...';
+        if (statusEl) statusEl.textContent = {{ _("Old AI-generator отправил запрос...")|tojson }};
         if (errorEl) { errorEl.style.display = 'none'; errorEl.textContent = ''; }
         promptInput.value = '';
 

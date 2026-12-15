@@ -106,7 +106,7 @@
   <div class="col-12 col-xl-9">
     {% if section_code == '__dashboard__' %}
     <div class="d-flex gap-2 flex-wrap align-items-center mb-3 section-toolbar dashboard-toolbar">
-      <button id="btnRefresh" class="btn btn-primary btn-sm" type="button">{{_('Refresh')}}</button>
+      <button id="btnRefresh" class="btn btn-outline-primary btn-sm" type="button">{{_('Refresh')}}</button>
       <button id="btnDashboardEdit" class="btn btn-outline-secondary btn-sm" type="button" title="{{ _('Edit layout') }}" aria-label="{{ _('Edit layout') }}"><i class="bi bi-gear-fill"></i></button>
       <button id="btnDashboardSave" class="btn btn-success btn-sm" type="button" style="display:none;">{{ _('Save layout') }}</button>
       <span id="status" class="text-muted small d-inline-flex align-items-center gap-2" role="status" aria-live="polite"><span class="nl-load-spinner d-none" aria-hidden="true"></span><span class="nl-status-text"></span></span>
@@ -122,7 +122,7 @@
     <div id="dashboardHint" class="alert alert-info py-2 small" style="display:none;">{{ _('Drag cards to reorder them, then save the layout.') }}</div>
     {% else %}
     <div class="d-flex gap-2 flex-nowrap align-items-center mb-3 section-toolbar">
-      <button id="btnRefresh" class="btn btn-primary btn-sm" type="button">{{_('Refresh')}}</button>
+      <button id="btnRefresh" class="btn btn-outline-primary btn-sm" type="button">{{_('Refresh')}}</button>
       <button id="btnExtImportNraw" class="btn btn-outline-success btn-sm" type="button" title="Open .nraw">{{ _('Open') }} .nraw</button>
       <input id="extImportNrawFile" type="file" accept=".nraw,application/vnd.nodalogic.nraw+json" hidden>
       <button id="btnSaveSoloSel" class="btn btn-outline-primary btn-sm" type="button">{{_('Save to Solo')}}</button>
@@ -677,12 +677,14 @@ function filterIsSemantic(idx){
   return ['semantic', 'semantic_index', 'semanic_index'].includes(filterIndexKind(idx));
 }
 function filterTypeName(idx){
+  if (filterIndexKind(idx) === 'date_index') return 'date';
   return String((idx && idx.filter_type) || 'string').trim();
 }
 function filterIsRefType(type){
   return /^Node\(.+\)$/.test(type) || /^Dataset\(.+\)$/.test(type);
 }
 function filterDefaultOp(idx, stateValues){
+  if (filterIndexKind(idx) === 'date_index') return 'between';
   if (filterIsSemantic(idx)) return 'legacy';
   const type = filterTypeName(idx);
   if (type === 'boolean') return 'eq';
@@ -690,6 +692,7 @@ function filterDefaultOp(idx, stateValues){
   return 'eq';
 }
 function filterOperatorOptions(idx, selected){
+  if (filterIndexKind(idx) === 'date_index') return '';
   if (filterIsSemantic(idx)) return '';
   const type = filterTypeName(idx);
   const listEnabled = !!(idx && idx.filter_list_enabled);
@@ -718,6 +721,12 @@ function renderFilters(meta){
   const panel = document.getElementById('filtersPanel');
   const body = document.getElementById('filtersBody');
   if (!panel || !body) return;
+  const filterSchema = JSON.stringify([filterIndexes, tagFilterItems, tagFilterState]);
+  const active = document.activeElement;
+  // Keep the native calendar/date segments alive while an automatic response
+  // updates the cards. Replacing the focused date input interrupts editing.
+  if (body.__dateFilterSchema === filterSchema && active?.type === 'date' && body.contains(active)) return;
+  body.__dateFilterSchema = filterSchema;
   if (!filterIndexes.length && !tagFilterItems.length) { panel.style.display = 'none'; body.innerHTML = ''; return; }
   panel.style.display = '';
   body.innerHTML = '';
@@ -764,7 +773,9 @@ function renderFilters(meta){
     const operatorControl = filterOperatorOptions(idx, op);
     let valueControl = `<input class="form-control form-control-sm" data-filter-input="${name}" type="text" value="${escapeHtml(previous.value || '')}">`;
 
-    if (type === 'boolean') {
+    if (type === 'date') {
+      valueControl = `<div class="d-flex gap-1"><input class="form-control form-control-sm" data-filter-input="${name}" type="date" aria-label="С" title="С" value="${escapeHtml(stateValues[0] || '')}"><input class="form-control form-control-sm" data-filter-date-to="${name}" type="date" aria-label="По" title="По" value="${escapeHtml(stateValues[1] || '')}"></div>`;
+    } else if (type === 'boolean') {
       valueControl = `<select class="form-select form-select-sm" data-filter-input="${name}"><option value=""></option><option value="true" ${String(previous.rawValue) === 'true' ? 'selected' : ''}>${sectionFilterText.yes}</option><option value="false" ${String(previous.rawValue) === 'false' ? 'selected' : ''}>${sectionFilterText.no}</option></select>`;
     } else if (filterIsRefType(type)) {
       valueControl = `<div class="input-group input-group-sm"><input class="form-control" data-filter-input="${name}" type="text" readonly value="${escapeHtml((stateViews.length ? stateViews.join(', ') : previous.value) || '')}" data-value="${escapeHtml((stateValues[0] || previous.rawValue || ''))}"><button class="btn btn-outline-secondary" type="button" data-filter-ref-action="${name}" data-filter-type="${escapeHtml(type)}" data-filter-label="${escapedLabel}">…</button><button class="btn btn-outline-secondary" type="button" data-filter-clear="${name}">×</button></div>`;
@@ -805,6 +816,14 @@ function renderFilters(meta){
         values: Array.isArray(prev.values) ? [...prev.values] : [],
         views: Array.isArray(prev.views) ? [...prev.views] : []
       };
+      if (filterTypeName(idx) === 'date') {
+        const toEl = body.querySelector(`[data-filter-date-to="${name}"]`);
+        next.op = 'between';
+        next.values = [String(inputEl.value || ''), String(toEl?.value || '')];
+        next.views = [...next.values];
+        filterState[name] = next;
+        continue;
+      }
       const multiValueAllowed = !!idx.filter_list_enabled || filterIsRefType(filterTypeName(idx));
       if (!multiValueAllowed || !['in','not_in'].includes(next.op)) {
         next.values = next.rawValue ? [next.rawValue] : [];
@@ -818,6 +837,18 @@ function renderFilters(meta){
     loadSection();
   }
 
+  let lastDateState = JSON.stringify(filterState);
+  function applyDateChange(el){
+    // Native date editors report an empty value while a segment is incomplete.
+    // A genuinely cleared field has badInput=false and opens that range bound.
+    if (el.validity?.badInput) return;
+    syncFilterStateOnly();
+    const state = JSON.stringify(filterState);
+    if (state === lastDateState) return;
+    lastDateState = state;
+    loadSection();
+  }
+
   body.querySelectorAll('[data-filter-enable]').forEach(el => {
     el.addEventListener('change', syncFilterStateAndReload);
   });
@@ -828,7 +859,16 @@ function renderFilters(meta){
       loadSection();
     });
   });
-  body.querySelectorAll('[data-filter-input]').forEach(el => {
+  body.querySelectorAll('[data-filter-input], [data-filter-date-to]').forEach(el => {
+    if (el.type === 'date') {
+      // input fires on calendar selection/spinner edits; change can wait until
+      // commit/blur. Deduplicate browsers which dispatch both for one edit.
+      ['input', 'change', 'blur'].forEach(event => el.addEventListener(event, () => applyDateChange(el)));
+      el.addEventListener('keydown', event => {
+        if (event.key === 'Enter') { event.preventDefault(); applyDateChange(el); }
+      });
+      return;
+    }
     if (el.tagName === 'SELECT' || el.readOnly) {
       if (!el.readOnly) el.addEventListener('change', syncFilterStateAndReload);
       return;
@@ -1048,7 +1088,10 @@ function buildFilterParams(){
     const values = Array.isArray(state.values) ? state.values.map(v => String(v ?? '').trim()).filter(v => v !== '') : [];
     const raw = String((values[0] ?? state.rawValue ?? state.value ?? '')).trim();
     let value = raw;
-    if (['in','not_in'].includes(op)) {
+    if (filterTypeName(idx) === 'date') {
+      value = Array.isArray(state.values) ? state.values : ['', ''];
+      if (!value.some(v => String(v || '').trim())) continue;
+    } else if (['in','not_in'].includes(op)) {
       if (!values.length) continue;
       value = values;
     } else if (!raw) {
@@ -2013,7 +2056,15 @@ async function loadSection() {
     window.__lastAppliedSearch = q;
   } catch(e) {
     console.error(e);
-    setStatus("Error");
+    const currentFilters = buildFilterParams();
+    if (String(currentFilters.index_filters || '') !== String(f.index_filters || '')) {
+      reloadQueued = true;
+      return;
+    }
+    // Previously failed filters left cards from the unfiltered request visible.
+    // Never present that stale payload as the result of the selected period.
+    if (f.index_filters && !isDashboard) render([], lastRawMeta);
+    setStatus("Error: " + String(e?.message || e));
   } finally {
     inFlight = false;
     if (reloadQueued) {
@@ -2146,8 +2197,8 @@ document.getElementById("autoToggle").addEventListener("change", () => {
   else stopAuto();
 });
 
-// init
-loadSection();
+// init: the workspace waits for the initial section request, not just iframe load.
+window.nlWorkspaceInitialReady = loadSection();
 if (document.getElementById("autoToggle").checked) startAuto();
 
 // If a node form is opened in a new tab/window, it can ask us to refresh.

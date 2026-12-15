@@ -1,7 +1,9 @@
 import uuid
+from save_metrics import node_save as _measure_save, timed as _save_timed, span as _save_span
 from datetime import datetime, timezone, timedelta
 from html import escape as html_escape
 from sqlitedict import SqliteDict
+import accounting_unit as _accounting_unit
 import os
 import threading
 import hashlib
@@ -21,6 +23,7 @@ import time
 import math
 import random
 import pickle
+import ordered_node_index as _ordered_index
 from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -41,6 +44,7 @@ def _reactive_module():
 _REACTIVE_NOTIFY_LOCAL = threading.local()
 
 
+@_save_timed("reactive")
 def _notify_reactive_write(node, old_data, new_data):
     """Best-effort bridge from ordinary Node persistence to Reactive graph.
 
@@ -49,6 +53,10 @@ def _notify_reactive_write(node, old_data, new_data):
     actually released its lock; otherwise a cross-node Reactive chain could
     create a lock-order deadlock.
     """
+    unit=_accounting_unit.current()
+    if unit is not None:
+        unit.node_notifications.append((node,dict(old_data or {}),dict(new_data or {})))
+        return
     pending = getattr(_REACTIVE_NOTIFY_LOCAL, "pending", None)
     if pending is None:
         pending = []
@@ -616,7 +624,7 @@ def _audit_user_id() -> str:
     return '_system'
 
 
-def _apply_node_audit(data, saved_state=None):
+def _apply_node_audit(data, saved_state=None, created_at=None):
     """Add immutable creation and current modification audit metadata."""
     if not isinstance(data, dict):
         return data
@@ -625,7 +633,7 @@ def _apply_node_audit(data, saved_state=None):
     user_id = _audit_user_id()
 
     created_user = data.get('_created_user') or old.get('_created_user')
-    created_date = data.get('_created_date') or old.get('_created_date')
+    created_date = data.get('_created_date') or old.get('_created_date') or created_at
     data['_created_user'] = str(created_user or user_id)
     data['_created_date'] = str(created_date or now)
     data['_last_change_user'] = user_id
@@ -1466,7 +1474,8 @@ def dispatch_node_class_event(node, event_name: str, input_data: dict) -> tuple[
                     continue
                 # Safe fallback when the optional job module is unavailable.
 
-            ok, data = _execute_event_action(node, action, input_data, 'method', event_name=event_name)
+            with _save_span(str(event_name) + ': ' + str(action.get('method') or action.get('source') or 'action')):
+                ok, data = _execute_event_action(node, action, input_data, 'method', event_name=event_name)
             if not ok:
                 return False, data or {}
 
@@ -1475,7 +1484,8 @@ def dispatch_node_class_event(node, event_name: str, input_data: dict) -> tuple[
                 post_input = dict(input_data or {}) if isinstance(input_data, dict) else {}
                 if data:
                     post_input['_previous_result'] = data
-                ok, post_data = _execute_event_action(node, action, post_input, 'postExecuteMethod', event_name=event_name)
+                with _save_span(str(event_name) + ': ' + post_method):
+                    ok, post_data = _execute_event_action(node, action, post_input, 'postExecuteMethod', event_name=event_name)
                 if not ok:
                     return False, post_data or {}
 
@@ -1567,6 +1577,7 @@ def dispatch_downloaded_node_event(download_url: str, event_name: str, input_dat
     node_payload = downloadJsonCached(download_url, force_refresh=force_refresh)
     return dispatch_json_node_event(node_payload, event_name, input_data or {})
 
+@_save_timed("onAcceptServer")
 def run_on_accept_server_once(node, saved_state: dict, input_data: dict | None = None) -> None:
     """Run config ClassEvent 'onAcceptServer' at most once per request per node.
 
@@ -1610,6 +1621,7 @@ def run_on_accept_server_once(node, saved_state: dict, input_data: dict | None =
         raise AcceptRejected(out)
 
 
+@_save_timed("onAfterAcceptServer")
 def run_on_after_accept_server_once(node, saved_state: dict, input_data: dict | None = None) -> None:
     """Run config ClassEvent 'onAfterAcceptServer' at most once per request per node.
 
@@ -1918,6 +1930,7 @@ class Node:
                     '_created_at': datetime.now(timezone.utc).isoformat(),
                     '_updated_at': datetime.now(timezone.utc).isoformat()
                 }
+                self.__class__._update_creation_order(config_uid, self._id, {}, initial_data)
             else:
                 # Constructing/loading an existing node is a read operation.
                 # Do not rewrite storage or touch _updated_at here: contract
@@ -1953,6 +1966,7 @@ class Node:
 
     
     @_data.setter
+    @_measure_save
     def _data(self, value):
         reactive_old = None
         reactive_new = None
@@ -1971,7 +1985,7 @@ class Node:
                 # persist what handler left in cache (it may have modified _data)
                 to_write = self._data_cache
                 if isinstance(to_write, dict):
-                    audited = _apply_node_audit(dict(to_write), saved_state)
+                    audited = _apply_node_audit(dict(to_write), saved_state, node_data.get("_created_at"))
                     self._data_cache = audited
                     node_data['_data'] = audited
                 else:
@@ -1980,9 +1994,14 @@ class Node:
                 self._storage[self._id] = node_data
                 reactive_old = saved_state
                 reactive_new = dict(node_data.get('_data') or {}) if isinstance(node_data.get('_data'), dict) else {}
+                try:
+                    self.__class__._update_defined_indexes(self._config_uid, self._id, saved_state, reactive_new)
+                except Exception:
+                    pass
         if reactive_old is not None:
             _notify_reactive_write(self, reactive_old, reactive_new)
     
+    @_measure_save
     def _save(self):
         reactive_old = None
         reactive_new = None
@@ -2014,11 +2033,11 @@ class Node:
                 # persist what handler left in cache (it may have modified _data)
                 to_write = self._data_cache
                 if isinstance(to_write, dict):
-                    audited = _apply_node_audit(dict(to_write), saved_state)
+                    audited = _apply_node_audit(dict(to_write), saved_state, node_data.get("_created_at"))
                     self._data_cache = audited
                     node_data["_data"] = audited
                 else:
-                    node_data["_data"] = _apply_node_audit(dict(stored), saved_state)
+                    node_data["_data"] = _apply_node_audit(dict(stored), saved_state, node_data.get("_created_at"))
 
                 node_data["_updated_at"] = datetime.now(timezone.utc).isoformat()
                 self._storage[self._id] = node_data
@@ -2319,13 +2338,18 @@ class Node:
                     # persist what handler left in cache (it may have modified _data)
                     to_write = new_node._data_cache
                     if isinstance(to_write, dict):
-                        audited = _apply_node_audit(dict(to_write), saved_state)
+                        audited = _apply_node_audit(dict(to_write), saved_state, node_data.get("_created_at"))
                         new_node._data_cache = audited
                         node_data['_data'] = audited
                     else:
-                        node_data['_data'] = _apply_node_audit(dict(new_state), saved_state)
+                        node_data['_data'] = _apply_node_audit(dict(new_state), saved_state, node_data.get("_created_at"))
                     node_data['_updated_at'] = datetime.now(timezone.utc).isoformat()
                     new_node._storage[new_node._id] = node_data
+
+                    try:
+                        new_node.__class__._update_defined_indexes(config_uid, new_node._id, saved_state, node_data['_data'])
+                    except Exception:
+                        pass
 
                     # run post-save hook AFTER persisting (only once per request)
                     run_on_after_accept_server_once(new_node, saved_state)
@@ -2477,7 +2501,7 @@ class Node:
             new_state["_id"] = normalize_own_uid(
                 self._config_uid, self.__class__.__name__, self._id
             )
-            audited = _apply_node_audit(new_state, saved_state)
+            audited = _apply_node_audit(new_state, saved_state, node_data.get("_created_at"))
             node_data["_data"] = audited
             node_data["_updated_at"] = datetime.now(timezone.utc).isoformat()
             self._storage[self._id] = node_data
@@ -2533,6 +2557,7 @@ class Node:
                 pass
             return True
 
+    @_measure_save
     def set_data(self, key, value):
         reactive_old = None
         reactive_new = None
@@ -2557,11 +2582,11 @@ class Node:
                 # persist what handler left in cache (it may have modified _data)
                 to_write = self._data_cache
                 if isinstance(to_write, dict):
-                    audited = _apply_node_audit(dict(to_write), saved_state)
+                    audited = _apply_node_audit(dict(to_write), saved_state, node_data.get("_created_at"))
                     self._data_cache = audited
                     node_data['_data'] = audited
                 else:
-                    node_data['_data'] = _apply_node_audit(dict(new_state), saved_state)
+                    node_data['_data'] = _apply_node_audit(dict(new_state), saved_state, node_data.get("_created_at"))
                 node_data['_updated_at'] = datetime.now(timezone.utc).isoformat()
                 self._storage[self._id] = node_data
 
@@ -2624,6 +2649,7 @@ class Node:
         if reactive_old is not None:
             _notify_reactive_write(self, reactive_old, reactive_new)
 
+    @_measure_save
     def update_data(self, data_dict):
         reactive_old = None
         reactive_new = None
@@ -2653,11 +2679,11 @@ class Node:
                 # persist what handler left in cache (it may have modified _data)
                 to_write = self._data_cache
                 if isinstance(to_write, dict):
-                    audited = _apply_node_audit(dict(to_write), saved_state)
+                    audited = _apply_node_audit(dict(to_write), saved_state, node_data.get("_created_at"))
                     self._data_cache = audited
                     node_data['_data'] = audited
                 else:
-                    node_data['_data'] = _apply_node_audit(dict(new_state), saved_state)
+                    node_data['_data'] = _apply_node_audit(dict(new_state), saved_state, node_data.get("_created_at"))
                 node_data['_updated_at'] = datetime.now(timezone.utc).isoformat()
                 self._storage[self._id] = node_data
 
@@ -3189,6 +3215,19 @@ class Node:
         if not definitions:
             return result
 
+        for idx in definitions:
+            if cls._defined_index_kind(idx) == "date_index":
+                name = str(idx["name"])
+                try:
+                    rebuilt = _ordered_index.rebuild(
+                        cls._ordered_index_path(cfg_uid, name), cls._bulk_storage_path(cfg_uid), cls._date_index_field(idx))
+                    result["nodes"] = max(result["nodes"], rebuilt["nodes"])
+                    result["index_nodes"][name] = rebuilt["rows"]
+                except Exception as exc:
+                    result["ok"] = False
+                    result["errors"].append(f"{name}: {exc}")
+        definitions = [idx for idx in definitions if cls._defined_index_kind(idx) != "date_index"]
+
         hash_definitions = [
             idx for idx in definitions
             if cls._defined_index_kind(idx) == "hash_index"
@@ -3390,7 +3429,7 @@ class Node:
                 if run_handlers:
                     run_on_accept_server_once(node, saved_state, user_data)
                 candidate = node._data_cache if isinstance(node._data_cache, dict) else new_state
-                audited = _apply_node_audit(dict(candidate), saved_state)
+                audited = _apply_node_audit(dict(candidate), saved_state, (old_record or {}).get("_created_at"))
                 now = datetime.now(timezone.utc).isoformat()
                 record = dict(old_record) if isinstance(old_record, dict) else {}
                 record.update({
@@ -3438,6 +3477,9 @@ class Node:
 
         index_result = None
         date_result = None
+        creation_path = cls._ordered_index_path(cfg_uid)
+        if os.path.exists(creation_path):
+            _ordered_index.rebuild(creation_path, cls._bulk_storage_path(cfg_uid))
         if rebuild_indexes:
             index_result = cls.rebuild_plain_indexes_fast(
                 cfg_uid, progress_text=f"{cls.__name__}: rebuilding indexes"
@@ -3493,6 +3535,9 @@ class Node:
             conn.close()
         for node_id in ids:
             cls._instance_locks.pop(node_id, None)
+            creation_path = cls._ordered_index_path(cfg_uid)
+            if os.path.exists(creation_path):
+                _ordered_index.update(creation_path, node_id, None)
         try:
             mod = _reactive_module()
             if mod is not None:
@@ -3541,6 +3586,8 @@ class Node:
         boundary and should perform any side effects only after ``ok=True``.
         Defined/date/global indexes are refreshed after the committed write.
         """
+        if _accounting_unit.current() is not None:
+            return _accounting_unit.atomic_node(self,expected,values,increments,reject_payload,reject_status_code,timeout)
         expected = dict(expected or {})
         values = dict(values or {})
         increments = dict(increments or {})
@@ -3618,7 +3665,7 @@ class Node:
                         self.__class__.__name__,
                         self._id,
                     )
-                    new_state = _apply_node_audit(new_state, saved_state)
+                    new_state = _apply_node_audit(new_state, saved_state, record.get("_created_at"))
 
                     record["_data"] = new_state
                     record["_updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -4092,6 +4139,7 @@ class Node:
         return out
 
     @classmethod
+    @_save_timed("_update_global_indexes")
     def _update_global_indexes(cls, node_uid: str, old_state, new_state):
         old_map = cls._extract_global_index_values(old_state or {})
         new_map = cls._extract_global_index_values(new_state or {})
@@ -4456,6 +4504,10 @@ class Node:
 
     @classmethod
     def _sync_text_search_sidecar(cls, index_name: str, config_uid, removed, added) -> None:
+        unit=_accounting_unit.current()
+        if unit is not None:
+            unit.sidecars.setdefault((cls.__name__,str(config_uid or ''),str(index_name)),set()).update(set(removed or [])|set(added or []))
+            return
         db_path = cls._text_search_db_path(index_name, config_uid)
         if not os.path.exists(db_path):
             return
@@ -4953,6 +5005,13 @@ class Node:
     @classmethod
     def _defined_index_has_rows(cls, index_name: str, config_uid=None) -> bool:
         idx_def = cls._defined_index_def(index_name, config_uid)
+        if cls._defined_index_kind(idx_def) == "date_index":
+            path = cls._ordered_index_path(config_uid, index_name)
+            if not os.path.exists(path):
+                return False
+            with _ordered_index.locked(path) as conn:
+                return _ordered_index.ready(conn, cls._date_index_field(idx_def)) and conn.execute(
+                    "SELECT 1 FROM ordered_entries LIMIT 1").fetchone() is not None
         kind = cls._defined_index_kind(idx_def)
         if cls._is_semantic_index_kind(kind):
             try:
@@ -5725,12 +5784,22 @@ class Node:
         keys_spec = idx.get("keys") or idx.get("field") or idx.get("key") or idx.get("fields") or ""
         old_vals = cls._extract_index_values(old_state or {}, keys_spec)
         new_vals = cls._extract_index_values(new_state or {}, keys_spec)
+        if idx_kind == "date_index":
+            field = cls._date_index_field(idx)
+            old_vals = [_ordered_index.date_key(_ordered_index.field_value(old_state or {}, field))]
+            new_vals = [_ordered_index.date_key(_ordered_index.field_value(new_state or {}, field))]
 
         # The previous implementation rewrote every bucket on every _save(),
         # even when indexed fields had not changed.  Besides needless fsyncs it
         # made harmless parent/child saves dominate long setup operations.
         if old_vals == new_vals:
             return False
+
+        if idx_kind == "date_index":
+            field = cls._date_index_field(idx)
+            value = _ordered_index.date_key(_ordered_index.field_value(new_state or {}, field))
+            _ordered_index.update(cls._ordered_index_path(config_uid, name), node_id, value)
+            return True
 
         if cls._is_semantic_index_kind(idx_kind):
             try:
@@ -5832,7 +5901,9 @@ class Node:
         cls._get_async_index_executor().submit(work)
 
     @classmethod
+    @_save_timed("_update_defined_indexes")
     def _update_defined_indexes(cls, config_uid, node_id, old_state, new_state, strict=False):
+        cls._update_creation_order(config_uid, node_id, old_state, new_state)
         defs = cls._get_defined_indexes(config_uid)
         if not defs:
             return {"written": [], "queued": []}
@@ -5847,10 +5918,14 @@ class Node:
             keys_spec = idx.get("keys") or idx.get("field") or idx.get("key") or idx.get("fields") or ""
             old_vals = cls._extract_index_values(old_state or {}, keys_spec)
             new_vals = cls._extract_index_values(new_state or {}, keys_spec)
+            if cls._defined_index_kind(idx) == "date_index":
+                field = cls._date_index_field(idx)
+                old_vals = [_ordered_index.date_key(_ordered_index.field_value(old_state or {}, field))]
+                new_vals = [_ordered_index.date_key(_ordered_index.field_value(new_state or {}, field))]
             if old_vals == new_vals:
                 continue
 
-            if not strict and cls._defined_index_async_write(idx):
+            if cls._defined_index_kind(idx) != "date_index" and not strict and _accounting_unit.current() is None and cls._defined_index_async_write(idx):
                 cls._queue_defined_index_update(config_uid, node_id, old_state, new_state, idx)
                 queued.append(name)
                 if name not in written:
@@ -5892,6 +5967,10 @@ class Node:
 
         idx_def = cls._defined_index_def(name, cfg_uid)
         idx_kind = cls._defined_index_kind(idx_def)
+        if idx_kind == "date_index":
+            if value is None or value == "":
+                return []
+            return cls.find_ids_by_date_index(name, value, value, cfg_uid, limit=limit)
         if cls._is_semantic_index_kind(idx_kind):
             result = cls._semantic_find_ids(name, value, cfg_uid)
             try:
@@ -6520,6 +6599,26 @@ class Node:
         }
         op = aliases.get(op, op)
 
+        if kind == "date_index":
+            if op in {"between", "range"}:
+                if isinstance(value, dict):
+                    low, high = value.get("from"), value.get("to")
+                elif isinstance(value, (list, tuple)) and len(value) == 2:
+                    low, high = value
+                else:
+                    raise ValueError("Date range requires [from, to]")
+            elif op == "eq":
+                if value is None or value == "":
+                    return []
+                low = high = value
+            elif op == "gte":
+                low, high = value, None
+            elif op == "lte":
+                low, high = None, value
+            else:
+                raise ValueError("Date index supports eq, gte, lte and between")
+            return cls.find_ids_by_date_index(name, low, high, cfg_uid, limit=limit)
+
         # Keep an explicit legacy operation for non-relational index kinds
         # (notably semantic indexes) so existing behaviour remains available.
         if op in {"legacy", "match"}:
@@ -6774,7 +6873,77 @@ class Node:
             return obj
         return None
 
-    # --- date index (fast queries by _data._date_key) ---
+    # --- declared date indexes, sharing the existing index lifecycle ---
+    @classmethod
+    def _ordered_index_path(cls, config_uid, index_name=None):
+        if index_name is not None:
+            return cls._text_search_db_path(index_name, config_uid)
+        key = f"{cls.__name__}_{config_uid}" if config_uid else cls.__name__
+        return os.path.join(STORAGE_BASE_PATH, f"{key}__creation_order.sqlite")
+
+    @staticmethod
+    def _date_index_field(idx):
+        field = str(idx.get("keys") or idx.get("field") or "").strip()
+        if not field or "|" in field:
+            raise ValueError("date_index requires exactly one date field")
+        return field
+
+    @classmethod
+    def _update_creation_order(cls, config_uid, node_id, old_state, new_state):
+        path = cls._ordered_index_path(config_uid)
+        # Backfilled on first ordered read. Avoid opening a projection for every
+        # unused class; once built, all ordinary node writes maintain it.
+        if not os.path.exists(path):
+            return
+        old = (old_state or {}).get("_created_date")
+        new = (new_state or {}).get("_created_date")
+        if new_state and old == new:
+            return
+        value = _ordered_index.creation_key({"_data": new_state}) if new_state else None
+        _ordered_index.update(path, node_id, value)
+
+    @classmethod
+    def _date_index_ids_page(cls, index_name, date_from=None, date_to=None, config_uid=None,
+                            *, limit=100, cursor=None, descending=True, offset=0):
+        cfg = str(config_uid or current_config_uid_from_handlers() or "").strip()
+        idx = cls._defined_index_def(index_name, cfg)
+        if not idx or cls._defined_index_kind(idx) != "date_index":
+            raise ValueError(f"Not a declared date_index: {index_name}")
+        return _ordered_index.select(cls._ordered_index_path(cfg, index_name), cls._bulk_storage_path(cfg),
+            cls._date_index_field(idx), date_from=date_from, date_to=date_to,
+            descending=descending, limit=limit, cursor=cursor, offset=offset)
+
+    @classmethod
+    def find_ids_by_date_index(cls, index_name, date_from=None, date_to=None, config_uid=None,
+                              *, limit=None, descending=True):
+        """Inclusive calendar-day range. Reads the index only, never node payloads."""
+        return cls._date_index_ids_page(index_name, date_from, date_to, config_uid,
+            limit=limit, descending=descending)["ids"]
+
+    @classmethod
+    def find_by_date_index(cls, index_name, date_from=None, date_to=None, config_uid=None,
+                          *, limit=None, descending=True):
+        cfg = config_uid or current_config_uid_from_handlers()
+        return {uid: node for uid in cls.find_ids_by_date_index(index_name, date_from, date_to, cfg,
+            limit=limit, descending=descending) if (node := cls.get(uid, cfg)) is not None}
+
+    @classmethod
+    def page_by_index(cls, index_name, *, date_from=None, date_to=None, config_uid=None,
+                      limit=100, cursor=None, descending=True):
+        """Date-index page: items (Node list), has_more and opaque next_cursor."""
+        cfg = config_uid or current_config_uid_from_handlers()
+        page = cls._date_index_ids_page(index_name, date_from, date_to, cfg,
+            limit=max(1, min(2000, int(limit))), cursor=cursor, descending=descending)
+        return {"items": [node for uid in page["ids"] if (node := cls.get(uid, cfg)) is not None],
+                "has_more": page["has_more"], "next_cursor": page["next_cursor"]}
+
+    @classmethod
+    def creation_page_data(cls, config_uid=None, *, limit=100, offset=0, cursor=None):
+        cfg = str(config_uid or current_config_uid_from_handlers() or "").strip()
+        source = cls._bulk_storage_path(cfg)
+        return _ordered_index.creation_page(cls._ordered_index_path(cfg), source, limit=limit, offset=offset, cursor=cursor)
+
+    # --- legacy date index (fast queries by _data._date_key) ---
 
     @classmethod
     def _get_date_index_storage(cls, config_uid=None):
@@ -8104,21 +8273,18 @@ DATASET_OBJ_CACHE  = ContextVar("DATASET_OBJ_CACHE", default=None)   # (cfg_uid,
 
 
 def current_config_uid_from_handlers() -> str:
+    # Preserve the innermost handlers-file precedence without inspect.stack(),
+    # which reads source files and resolves paths for every frame.
+    frame = sys._getframe(1)
     try:
-        for fi in inspect.stack():
-            fp = ""
-            try:
-                fp = fi.frame.f_globals.get("__file__", "") or ""
-            except Exception:
-                fp = ""
+        while frame is not None:
+            fp = str(frame.f_globals.get("__file__", "") or "")
             if fp and (os.sep + "Handlers" + os.sep) in fp and fp.endswith(os.sep + "handlers.py"):
                 return os.path.basename(os.path.dirname(fp))
-    except Exception:
-        pass
-    try:
-        return (CURRENT_CONFIG_UID.get() or "").strip()
-    except Exception:
-        return ""
+            frame = frame.f_back
+    finally:
+        del frame
+    return str(CURRENT_CONFIG_UID.get() or "").strip()
 
 
 class DataSets:

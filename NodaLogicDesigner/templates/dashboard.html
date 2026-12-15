@@ -48,6 +48,9 @@
                             <i class="bi bi-people"></i> {{ _('Users') }}
                         </a>
 
+                        {% if trackers_available is defined and trackers_available %}
+                        <a href="{{ url_for('trackers.page') }}" class="btn btn-outline-primary me-2"><i class="bi bi-geo-alt"></i> {{ 'Trackers' if get_locale() == 'en' else 'Трекеры' }}</a>
+                        {% endif %}
                         {% if solutions_available is defined and solutions_available %}
                         <a href="{{ url_for('solutions_page') }}" class="btn btn-outline-primary me-2">
                             <i class="bi bi-stars"></i> {{ _('Solutions') }}

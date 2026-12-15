@@ -7675,3 +7675,21 @@ msgstr ""
 
 #~ msgid "Меняю язык решения…"
 #~ msgstr "Меняю язык решения…"
+
+msgid "Save timing"
+msgstr "Время сохранения"
+
+msgid "No save timing recorded yet. Save this node to collect timings."
+msgstr "Замеров пока нет. Сохраните узел, чтобы получить время выполнения."
+
+msgid "Nested times are included in their parent. Self time excludes measured child calls."
+msgstr "Вложенное время включено в родительский этап. Собственное время не включает замеренные дочерние вызовы."
+
+msgid "Stage"
+msgstr "Этап"
+
+msgid "Calls"
+msgstr "Вызовы"
+
+msgid "Self, ms"
+msgstr "Собственное, мс"

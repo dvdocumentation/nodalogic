@@ -21,7 +21,7 @@ Layout = Union[str, List[List[Dict[str, Any]]]]
 # generated configuration.
 NODALAYOUT_WEB_ELEMENT_TYPES = frozenset({
     "Text", "Picture", "Files", "Divider", "Separator", "VerticalDivider", "HTML", "Button", "Input", "TextInput", "Switch", "CheckBox",
-    "Table", "Parameters", "NodeChildren", "Spinner",
+    "Table", "Parameters", "NodeChildren", "Spinner", "Period", "ToggleButtons",
     "DatasetField", "DatasetInput", "DatasetLink", "DataSetLink",
     "NodeInput", "NodeLink", "ExtensionPicture", "ExtensionGeoTag", "Reactive",
     "VerticalLayout", "HorizontalLayout", "VerticalScroll", "HorizontalScroll", "Card",
@@ -1121,6 +1121,19 @@ def render_nodalayout_html(
       - node_cover: Callable[[str,str], str]  (returns HTML)
       - node_children_tree: Callable[[str,str], List[Dict]] (recursive tree)
     """
+    # Platform labels follow the active client locale, not the configuration's data.
+    ui_lang = (context or {}).get("ui_lang")
+    if not ui_lang:
+        try:
+            from flask_babel import get_locale
+            ui_lang = get_locale()
+        except Exception:
+            ui_lang = "en"
+    is_ru = str(ui_lang or "en").lower().startswith("ru")
+
+    def ui(ru: str, en: str) -> str:
+        return escape(ru if is_ru else en)
+
     rows = _coerce_layout(layout)
     ctx_target = (context or {}).get("target") or {}
 
@@ -1919,6 +1932,54 @@ def render_nodalayout_html(
             )
 
 
+        # A period binds two independent date fields, just like ordinary DATE inputs.
+        if t == "Period":
+            start = str(el.get("from_id") or "date_from").strip()
+            end = str(el.get("to_id") or "date_to").strip()
+            caption = _resolve_vars(str(el.get("caption") or ("Период" if is_ru else "Period")), node_data)
+            def period_input(field, label):
+                value = _resolve_vars(str(el.get("from_value" if field == start else "to_value") or ("@" + field)), node_data)
+                attrs = ' data-nl-inline-node-field="1"' if (context or {}).get("inline_node_row") else ""
+                return (f'<input class="nl-input nl-period-date" type="date" aria-label="{escape(label)}" '
+                        f'data-path="{escape(field)}" data-id="{escape(field)}" data-nl-date="1"{attrs} '
+                        f'value="{escape(value[:10])}"/>')
+            options = [("", "Выбрать период", "Choose period"), ("all", "За всё время", "All time"),
+                       ("today", "Сегодня", "Today"), ("week", "Эта неделя", "This week"),
+                       ("month", "Этот месяц", "This month"), ("quarter", "Этот квартал", "This quarter"),
+                       ("year", "Этот год", "This year")]
+            opts = "".join(f'<option value="{key}">{ui(ru, en)}</option>' for key, ru, en in options)
+            return (f'<div class="nl-period"{style_attr}><span class="nl-period-caption">{escape(caption)}</span>'
+                    f'{period_input(start, "С" if is_ru else "From")}<span class="nl-period-separator">{ui("по", "to")}</span>'
+                    f'{period_input(end, "По" if is_ru else "To")}'
+                    f'<select class="nl-period-preset" aria-label="{ui("Выбрать период", "Choose period")}" title="{ui("Выбрать период", "Choose period")}">{opts}</select></div>')
+
+        if t == "ToggleButtons":
+            sid = str(el.get("id") or "toggle").strip()
+            raw = el.get("value")
+            current = _resolve_vars(str(raw if raw is not None else "@" + sid), node_data)
+            ds = _layout_value(el.get("dataset") or [], node_data)
+            ds = ds if isinstance(ds, list) else []
+            caption = _resolve_vars(str(el.get("caption") or ""), node_data)
+            options, buttons = [], []
+            for item in ds:
+                if not isinstance(item, dict) or item.get("_id") is None:
+                    continue
+                key = str(item["_id"]); label = str(item.get("_view", key))
+                selected = key == current
+                options.append(f'<option value="{escape(key)}"{" selected" if selected else ""}>{escape(label)}</option>')
+                buttons.append(f'<button type="button" class="nl-toggle-button" data-nl-toggle-value="{escape(key)}" aria-pressed="{str(selected).lower()}">{escape(label)}</button>')
+            if not any(isinstance(item, dict) and str(item.get("_id")) == current for item in ds):
+                options.insert(0, '<option value="" selected hidden></option>')
+            ds_json = escape(json.dumps(ds, ensure_ascii=False))
+            attrs = ' data-nl-inline-node-field="1"' if (context or {}).get("inline_node_row") else ""
+            caption_html = f'<span class="nl-label">{escape(caption)}</span>' if caption else ""
+            group_class = "nl-toggle-group nl-toggle-separated" if el.get("separated") is True else "nl-toggle-group"
+            return (f'<div class="nl-toggle-field"{style_attr}>'
+                    f'{caption_html}'
+                    f'<div class="{group_class}" role="group" aria-label="{escape(caption or sid)}">'
+                    f'<select hidden data-id="{escape(sid)}" data-path="{escape(sid)}" data-nl-spinner="1" data-nl-dataset="{ds_json}"{attrs}>{"".join(options)}</select>'
+                    f'{"".join(buttons)}</div></div>')
+
         # Inputs
         if t in ("Input", "TextInput"):
             path = escape(str(el.get("id") or ""))
@@ -2097,10 +2158,11 @@ def render_nodalayout_html(
             raw_tpl = el.get("caption", el.get("value", "Button"))
             caption = _resolve_vars(str(raw_tpl), node_data)
             bid = escape(str(el.get("id") or "btn"))
+            primary_class = " nl-button-primary" if el.get("primary") is True else ""
             # no match_parent in web: use wrap_content by default
             tpl = _tpl_attr("text", raw_tpl)
             return (
-                f'<button class="nl-button"{style_attr} data-nl-click="1" data-nl-listener="{bid}" '
+                f'<button class="nl-button{primary_class}"{style_attr} data-nl-click="1" data-nl-listener="{bid}" '
                 f'type="button"{tpl}>{escape(caption)}</button>'
             )
 
@@ -2153,7 +2215,7 @@ def render_nodalayout_html(
                     inner = render_nodalayout_html(row_layout, child_data,
                                                    assets_base_dir=assets_base_dir, context=row_context)
                 except Exception:
-                    inner = '<div class="text-danger small">Не удалось отобразить строку.</div>'
+                    inner = f'<div class="text-danger small">{ui("Не удалось отобразить строку.", "Could not display the row.")}</div>'
                 parts.append(
                     f'<div class="nl-node-repeater-item" data-nl-inline-node-row="1" '
                     f'data-nl-inline-node-class="{escape(child_class)}" '
@@ -2161,7 +2223,7 @@ def render_nodalayout_html(
                     f'data-nl-inline-node-data="{row_data_attr}">'
                     f'{inner}<div class="nl-node-repeater-error" data-nl-inline-node-error="1" hidden></div></div>'
                 )
-            empty = '<div class="text-muted small py-3">Пока нет строк. Нажмите «Добавить».</div>' if not parts else ""
+            empty = f'<div class="text-muted small py-3">{ui("Пока нет строк. Нажмите «Добавить».", "No rows yet. Click Add.")}</div>' if not parts else ""
             return (f'<div class="nl-node-repeater" data-nl-node-repeater="{escape(str(el.get("id") or ""))}"{style_attr}>'
                     + empty + "".join(parts) + "</div>")
 
@@ -2448,7 +2510,8 @@ def render_nodalayout_html(
                             if hierarchy and column_index == 0:
                                 has_children = bool(children.get(node_id)) if hierarchy else False
                                 tree_toggle = (f'<button type="button" class="nl-tree-toggle" data-nl-tree-toggle="1" '
-                                               f'aria-expanded="true" title="Свернуть">▾</button>' if has_children else
+                                               f'aria-expanded="true" title="{ui("Свернуть", "Collapse")}" '
+                                               f'data-nl-collapse-title="{ui("Свернуть", "Collapse")}" data-nl-expand-title="{ui("Развернуть", "Expand")}">▾</button>' if has_children else
                                                '<span class="nl-tree-toggle-placeholder"></span>')
                             if row_layout and column_index == 0:
                                 cell_html += '<div class="nl-inline-node-error" data-nl-inline-node-error="1" hidden></div>'
@@ -2518,10 +2581,10 @@ def render_nodalayout_html(
                         if add_listener:
                             action_buttons.append(f'<button type="button" class="nl-table-add-child" data-nl-click="1" '
                                 f'data-nl-listener="{escape(add_listener)}" data-nl-extra-path="{escape(add_parent_path)}" '
-                                f'data-nl-extra-value="{escape(node_class)}${escape(node_id)}"{event_target_attr} title="Добавить подчинённую строку" '
-                                f'aria-label="Добавить подчинённую строку">＋</button>')
+                                f'data-nl-extra-value="{escape(node_class)}${escape(node_id)}"{event_target_attr} title="{ui("Добавить подчинённую строку", "Add child row")}" '
+                                f'aria-label="{ui("Добавить подчинённую строку", "Add child row")}">＋</button>')
                         if move_listener:
-                            for direction, glyph, title in (("up", "↑", "Переместить выше"), ("down", "↓", "Переместить ниже")):
+                            for direction, glyph, title in (("up", "↑", ui("Переместить выше", "Move up")), ("down", "↓", ui("Переместить ниже", "Move down"))):
                                 action_buttons.append(f'<button type="button" class="nl-table-move-row" data-nl-click="1" '
                                     f'data-nl-listener="{escape(move_listener)}" data-nl-extra-path="{escape(move_node_path)}" '
                                     f'data-nl-extra-value="{escape(node_class)}${escape(node_id)}" '
@@ -2539,7 +2602,7 @@ def render_nodalayout_html(
                     listener = escape(add_listener)
                     root_add = (f'<tfoot><tr><td colspan="{len(cols)}"><button type="button" class="nl-table-add-root" '
                                 f'data-nl-click="1" data-nl-listener="{listener}" data-nl-extra-path="{escape(add_parent_path)}" '
-                                f'data-nl-extra-value=""{event_target_attr} title="Добавить строку в корень">＋ Добавить строку</button></td></tr></tfoot>')
+                                f'data-nl-extra-value=""{event_target_attr} title="{ui("Добавить строку в корень", "Add top-level row")}">＋ {ui("Добавить строку", "Add row")}</button></td></tr></tfoot>')
                 enhanced_class = " nl-inline-enhanced-table" if (hierarchy or row_layout or add_listener or move_listener) else ""
                 enhanced_wrap_class = " nl-inline-enhanced-table-wrap" if enhanced_class else ""
                 body = "".join(body_rows)
@@ -2595,7 +2658,7 @@ def render_nodalayout_html(
                     f'data-nl-table-id="{tid}" data-nl-dataset-name="{escape(ds_name)}" '
                     f'data-nl-as-table="{"1" if as_table else "0"}"{style_attr}>'
                     f'<input class="form-control form-control-sm" '
-                    f'data-nl-dataset-search="1" placeholder="Поиск..."/>'
+                    f'data-nl-dataset-search="1" placeholder="{ui("Поиск...", "Search...")}"/>'
                     f'<div class="mt-2" data-nl-dataset-body="1"></div>'
                     f'</div>'
                 )
@@ -2898,12 +2961,12 @@ def render_nodalayout_html(
             if isinstance(el, dict):
                 t = el.get("type")
    
-                if t in ("Input", "TextInput", "Spinner",  "Date", "DateInput",   "NodeInput", "DatasetField", "DatasetInput"):
+                if t in ("Input", "TextInput", "Spinner", "Period", "ToggleButtons",  "Date", "DateInput",   "NodeInput", "DatasetField", "DatasetInput"):
                     is_field = True
                 # Some elements are containers and should take full row width by default.
                 # Tabs in particular looked "shrunken" because their wrapper cell is a flex item
                 # with auto width; mark them as full-width like Table/NodeChildren.
-                if el.get("type") in ("Table", "NodeChildren", "NodeRepeater", "Tabs", "CodeFrame", "Divider", "Separator", "Files"):
+                if el.get("type") in ("Table", "NodeChildren", "NodeRepeater", "Tabs", "CodeFrame", "Divider", "Separator", "Files", "Period", "ToggleButtons"):
                     cell_cls += " nl-cell-full"
                 elif el.get("type") == "VerticalDivider":
                     cell_cls += " nl-cell-vertical-divider"
@@ -3094,12 +3157,22 @@ DEFAULT_NL_CSS = """
 /* Input fields with labels */
 .nl-field{display:flex;gap:10px;max-width:100%;min-width:0; width:100%}
 .nl-field-row{flex-direction:row;align-items:center}
+.nl-period{display:flex;align-items:center;gap:3px;max-width:100%;overflow-x:auto;white-space:nowrap;min-width:0}
+.nl-period-caption{flex:none}.nl-period .nl-period-date{box-sizing:border-box;flex:0 0 105px;width:105px;min-width:105px;padding:0.48rem 3px;font-size:12px}.nl-period-separator{flex:none;color:#596579}
+.nl-period-preset{flex:none;width:30px;min-width:30px;height:36px;border:1px solid #cbd5e1;border-radius:4px;background:#fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2324559a' d='M12 15.4l-6-6L7.4 8 12 12.6 16.6 8 18 9.4l-6 6Z'/%3E%3C/svg%3E") center / 18px 18px no-repeat;appearance:none;color:#24559a;cursor:pointer;font-size:0}
+.nl-period-preset option{font-size:14px;color:#17233a}
+.nl-toggle-field{display:flex;align-items:center;gap:8px;min-width:0}.nl-toggle-group{display:inline-flex;overflow-x:auto;max-width:100%}
+.nl-toggle-button{border:1px solid #9aacc6;background:white;color:#244b85;padding:7px 12px;white-space:nowrap;cursor:pointer}
+.nl-toggle-button+ .nl-toggle-button{border-left:0}.nl-toggle-button:first-of-type{border-radius:5px 0 0 5px}.nl-toggle-button:last-child{border-radius:0 5px 5px 0}
+.nl-toggle-separated{display:flex;flex:1;gap:6px;width:100%}.nl-toggle-separated .nl-toggle-button{flex:1 1 0;min-width:0;border:1px solid #9aacc6!important;border-radius:4px!important}
+.nl-toggle-button[aria-pressed="true"]{background:#244b85;color:white}.nl-toggle-button:focus-visible,.nl-period-preset:focus-visible{outline:2px solid #3b82f6;outline-offset:2px}
+
 .nl-field-col{flex-direction:column;align-items:stretch;min-height:0}
 .nl-label{flex:0 0 33.333%;max-width:33.333%;opacity:.85}
 
 .nl-field-col .nl-label{flex:0 0 auto;max-width:100%}
 
-.nl-input{max-width:100%;min-width:140px;flex:1 1 auto;border-radius:8px;border:1px solid rgba(114,128,142,.3);padding:.48rem .65rem;box-shadow:none;transition:border-color .13s ease}.nl-input:focus{outline:0;border-color:#7b9d91;box-shadow:0 0 0 2px rgba(35,126,86,.08)}
+.nl-input{max-width:100%;min-width:140px;flex:1 1 auto;border-radius:8px;border:1px solid rgba(114,128,142,.3);padding:.48rem .65rem;box-shadow:none;transition:border-color .13s ease}.nl-input:focus{outline:0;border-color:#7899cc;box-shadow:0 0 0 2px rgba(35,78,150,.12)}
 .nl-input-fill{flex:1 1 auto;min-height:0}
 
 .nl-field-fill{height:100%;min-height:0;flex:1 1 auto}
@@ -3111,14 +3184,20 @@ DEFAULT_NL_CSS = """
   width:auto;
   font-size: inherit;
   line-height: 1;
-  padding: .18rem .45rem;
-  border-radius:.55rem;
-  border:1px solid rgba(0,0,0,.25);
+  padding: .38rem .65rem;
+  border-radius:5px;
+  border:1px solid #b9c9e0;
+  color:#214b91;
   background:#fff;
+  font-weight:600;
   cursor:pointer;
   user-select:none;
 }
-.nl-button:hover{background:rgba(0,0,0,.04)}
+.nl-button:hover{background:#edf3fc}
+.nl-button-primary{background:#234e96;border-color:#234e96;color:#fff}
+.nl-button-primary:hover{background:#183b79}
+.nl-button:disabled{opacity:.55;cursor:not-allowed}
+.nl-button:focus-visible{outline:2px solid #507bc4;outline-offset:2px}
 .nl-check{cursor:pointer;user-select:none}
 
 /* Switch */
@@ -3256,7 +3335,7 @@ DEFAULT_NL_CSS = """
 .nl-inline-tree-table .nl-tree-toggle:hover{background:rgba(15,23,42,.07)!important;color:#0f172a}
 .nl-inline-tree-table .nl-tree-toggle-placeholder{display:inline-block;flex:0 0 1.45rem;width:1.45rem}
 .nl-inline-tree-table .nl-inline-node-error{color:#b42318;background:#fff0f1;border:1px solid #f3b4ba;border-radius:5px;padding:.2rem .4rem;margin-top:.2rem;font-size:.875rem}
-.nl-inline-tree-table .nl-table-add-root{border:0;background:transparent;color:#176b47;font-weight:600;padding:.35rem .25rem;cursor:pointer}
+.nl-inline-tree-table .nl-table-add-root{border:0;background:transparent;color:#234e96;font-weight:600;padding:.35rem .25rem;cursor:pointer}
 
 .nl-grid{
   display:grid;
@@ -3299,7 +3378,7 @@ DEFAULT_NL_CSS = """
 .nl-virtual-table tbody tr + tr td {
   padding-top: 6px;
 }
-.nl-vt-add-btn{width:32px;height:32px;padding:0;border:none;border-radius:8px;background:#198754;color:#fff;font-size:22px;line-height:1;font-weight:700;display:inline-flex;align-items:center;justify-content:center;box-shadow:0 1px 2px rgba(0,0,0,.08);vertical-align:middle}.nl-vt-add-btn>span{display:block;line-height:1;transform:translateY(-1px)}
+.nl-vt-add-btn{width:32px;height:32px;padding:0;border:none;border-radius:8px;background:#234e96;color:#fff;font-size:22px;line-height:1;font-weight:700;display:inline-flex;align-items:center;justify-content:center;box-shadow:0 1px 2px rgba(0,0,0,.08);vertical-align:middle}.nl-vt-add-btn>span{display:block;line-height:1;transform:translateY(-1px)}
 .nl-vt-add-btn:hover{filter:brightness(.96)}
 .nl-vt-empty{border:1px dashed rgba(0,0,0,.2);border-radius:12px;padding:14px;color:rgba(0,0,0,.55);background:rgba(0,0,0,.01)}
 .nl-vt-row-cover{display:block;width:100%}
@@ -3333,7 +3412,7 @@ DEFAULT_NL_CSS = """
 }
 
 .nl-btn-add {
-  background: #198754;      /* bootstrap success green */
+  background: #234e96;      /* platform primary */
   color: #fff;
   border: none;
   border-radius: 8px;
@@ -3344,7 +3423,7 @@ DEFAULT_NL_CSS = """
 }
 
 .nl-btn-add:hover {
-  background: #157347;      /* темнее при наведении */
+  background: #183b79;      /* темнее при наведении */
 }
 
 .nl-btn-add:active {

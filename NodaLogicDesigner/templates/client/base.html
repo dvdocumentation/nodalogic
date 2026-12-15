@@ -8,6 +8,15 @@
       href="{{ asset_url('https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.0/font/bootstrap-icons.css') }}">
     <style>
   {{ nl_css | safe }}
+  :root{--nl-ink:#17243a;--nl-primary:#234e96;--nl-primary-hover:#183b79;--nl-border:#c9d4e5;--nl-tint:#edf3fc;--bs-primary:#234e96;--bs-primary-rgb:35,78,150;--bs-link-color:#234e96;--bs-link-hover-color:#183b79;--bs-body-color:#17243a;--bs-border-color:#d7dfeb;--bs-body-bg:#fff;--bs-focus-ring-color:rgba(35,78,150,.25)}
+  .navbar.bg-light{background:#fff!important}
+  .navbar-brand{color:var(--nl-ink)}
+  .btn{--bs-btn-border-radius:5px;--bs-btn-font-weight:600}
+  .btn-primary,.btn-success,.btn-save-close{--bs-btn-color:#fff;--bs-btn-bg:var(--nl-primary);--bs-btn-border-color:var(--nl-primary);--bs-btn-hover-color:#fff;--bs-btn-hover-bg:var(--nl-primary-hover);--bs-btn-hover-border-color:var(--nl-primary-hover);--bs-btn-active-color:#fff;--bs-btn-active-bg:var(--nl-primary-hover);--bs-btn-active-border-color:var(--nl-primary-hover);--bs-btn-disabled-color:#fff;--bs-btn-disabled-bg:var(--nl-primary);--bs-btn-disabled-border-color:var(--nl-primary);--bs-btn-focus-shadow-rgb:35,78,150}
+  .btn-outline-primary,.btn-outline-success,.btn-outline-secondary,.btn-secondary,.btn-light{--bs-btn-color:var(--nl-primary);--bs-btn-bg:#fff;--bs-btn-border-color:var(--nl-border);--bs-btn-hover-color:var(--nl-primary-hover);--bs-btn-hover-bg:var(--nl-tint);--bs-btn-hover-border-color:#9bb2d3;--bs-btn-active-color:var(--nl-primary);--bs-btn-active-bg:#dfeafa;--bs-btn-active-border-color:#9bb2d3;--bs-btn-disabled-color:#64748b;--bs-btn-disabled-bg:#fff;--bs-btn-disabled-border-color:var(--nl-border);--bs-btn-focus-shadow-rgb:35,78,150}
+  .form-check-input:checked{background-color:var(--nl-primary);border-color:var(--nl-primary)}
+  .form-control:focus,.form-select:focus{border-color:#7899cc;box-shadow:0 0 0 .2rem rgba(35,78,150,.13)}
+
   .nl-platform-release{color:#8993a4;font-size:.68rem;font-weight:400;letter-spacing:.01em;white-space:nowrap;}
   .nl-load-spinner{display:inline-block;width:.9rem;height:.9rem;border:.15rem solid currentColor;border-right-color:transparent;border-radius:50%;animation:nl-spin .7s linear infinite;}
   @keyframes nl-spin{to{transform:rotate(360deg)}}
@@ -26,7 +35,7 @@
   <div class="container-fluid">
     <a class="navbar-brand fw-bold d-flex align-items-baseline" href="{{ url_for('client.home') }}">
       <span>NodaLogic</span>
-      {% if platform_releases %}<small class="nl-platform-release ms-2">сервер {{ platform_releases.server }} · клиент {{ platform_releases.client }} · формат {{ platform_releases.format }}</small>{% endif %}
+      {% if platform_releases %}<small class="nl-platform-release ms-2">{{ _("сервер") }} {{ platform_releases.server }} · {{ _("клиент") }} {{ platform_releases.client }} · {{ _("формат") }} {{ platform_releases.format }}</small>{% endif %}
     </a>
     <div class="d-flex gap-2 align-items-center">
       {% if current_user.is_authenticated %}
@@ -35,6 +44,9 @@
           <a href="{{ url_for('dashboard') }}" class="btn btn-sm btn-outline-primary me-3">{{ _('Designer') }}</a>
         {% endif %}
 
+        {% if trackers_available is defined and trackers_available and (current_user.can_designer or current_user.can_manage_servers) %}
+          <a class="btn btn-sm btn-outline-primary" href="{{ url_for('trackers.page') }}"><i class="bi bi-geo-alt"></i> {{ 'Trackers' if get_locale() == 'en' else 'Трекеры' }}</a>
+        {% endif %}
         <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('client.repos_manage') }}">{{_('Repo')}}</a>
         <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('client.client_settings') }}">{{_('Settings')}}</a>
         <form method="post" action="{{ url_for('client.repos_refresh_all') }}" class="d-inline">
@@ -91,20 +103,22 @@
     <div id="nlWindowTabs" class="nl-window-tabs" role="tablist"></div>
     <button type="button" id="nlCloseAllWindows" class="btn btn-sm btn-outline-danger text-nowrap"><i class="bi bi-x-circle me-1"></i>{{ _('Close all') }}</button>
   </div>
-  <div id="nlWindowFrames" class="nl-window-frames"></div>
+  <div id="nlWindowFrames" class="nl-window-frames"><div id="nlWindowLoading" class="nl-window-loading" hidden role="status"><span class="nl-load-spinner" aria-hidden="true"></span><span id="nlWindowLoadingText"></span><button id="nlWindowRetry" type="button" class="btn btn-sm btn-outline-primary" hidden>{{ _('Refresh') }}</button></div></div>
 </div>
 <style>
   #nlWindowWorkspace{position:fixed;left:0;right:0;top:0;bottom:0;z-index:3000;background:#f5f7fb;display:flex;flex-direction:column;border-left:1px solid #dfe5ef;overflow:hidden;box-sizing:border-box;}
   .nl-window-bar{display:flex;align-items:center;gap:10px;padding:8px 12px;background:#fff;border-bottom:1px solid #dfe5ef;box-shadow:0 3px 12px rgba(23,37,61,.07);}
   .nl-window-tabs{display:flex;align-items:center;gap:6px;overflow-x:auto;min-width:0;flex:1;scrollbar-width:thin;}
-  .nl-window-tab{display:flex;align-items:center;gap:8px;max-width:260px;min-width:110px;padding:7px 9px 7px 12px;border:1px solid #e2e8f0;border-radius:10px 10px 4px 4px;background:#f8fafc;color:#475569;font-size:.87rem;cursor:pointer;}
+  .nl-window-tab{display:flex;flex:0 0 auto;align-items:center;gap:8px;max-width:260px;min-width:110px;padding:7px 9px 7px 12px;border:1px solid #e2e8f0;border-radius:10px 10px 4px 4px;background:#f8fafc;color:#475569;font-size:.87rem;cursor:pointer;}
   .nl-window-tab.active{background:#eaf0ff;border-color:#c8d7ff;color:#214db3;font-weight:600;}
   .nl-window-tab-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
   .nl-window-tab-close{border:0;background:transparent;color:inherit;opacity:.65;padding:0 2px;line-height:1;font-size:1.1rem;}
   .nl-window-tab-close:hover{opacity:1;color:#dc3545;}
   .nl-window-frames{flex:1;min-height:0;position:relative;}
-  .nl-window-frame{position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff;display:none;}
-  .nl-window-frame.active{display:block;}
+  .nl-window-frame{position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff;visibility:hidden;pointer-events:none;}
+  .nl-window-frame.active.is-ready{visibility:visible;pointer-events:auto;}
+  .nl-window-loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;background:#fff;color:var(--nl-primary);z-index:2;}
+  .nl-window-loading[hidden]{display:none}
   @media(max-width:600px){.nl-window-bar{padding:6px}.nl-window-tab{max-width:190px;min-width:94px;padding:6px 7px}}
 </style>
 
@@ -257,7 +271,7 @@ window.Dialog = function(spec, onResult){
 
   btn.addEventListener('click', async () => {
     btn.disabled = true;
-    btn.innerHTML = 'Обновляю…';
+    btn.innerHTML = {{ _("Обновляю…")|tojson }};
     try {
       const csrf = getCsrf();
       const headers = { 'Accept': 'application/json' };
@@ -327,7 +341,38 @@ window.Dialog = function(spec, onResult){
   const closeAll=document.getElementById('nlCloseAllWindows');
   if(!workspace||!tabsEl||!framesEl) return;
   const tabs=[];
-  let activeId=null;
+  let activeId=null, loadingTab=null, loadTimer=null;
+  const loadingEl=document.getElementById('nlWindowLoading');
+  const loadingText=document.getElementById('nlWindowLoadingText');
+  const retryEl=document.getElementById('nlWindowRetry');
+  const loadLabel={{ ('Загрузка…' if client_ui_lang|default('en') == 'ru' else 'Loading…')|tojson }};
+  const failedLabel={{ ('Не удалось дождаться загрузки. Можно повторить.' if client_ui_lang|default('en') == 'ru' else 'Loading did not finish. You can retry.')|tojson }};
+  function updateLoading(){
+    const t=tabs.find(t=>t.id===activeId);
+    loadingEl.hidden=!t||t.state==='ready';
+    loadingText.textContent=t?.state==='failed'?failedLabel:loadLabel;
+    retryEl.hidden=t?.state!=='failed';
+    loadingEl.querySelector('.nl-load-spinner').hidden=t?.state==='failed';
+  }
+  function finishLoading(t,state){
+    t.state=state;t.frame.classList.toggle('is-ready',state==='ready');
+    if(loadingTab===t){clearTimeout(loadTimer);loadTimer=null;loadingTab=null;}
+    updateLoading();pumpLoads();
+  }
+  function pumpLoads(){
+    if(loadingTab)return;
+    const next=tabs.find(t=>t.id===activeId&&t.state==='queued')||tabs.find(t=>t.state==='queued');
+    if(!next)return;
+    loadingTab=next;next.state='loading';next.loadGeneration=(next.loadGeneration||0)+1;updateLoading();
+    recordOpenDiagnostic('tab-loading',{tabId:next.id,url:next.url});
+    loadTimer=setTimeout(()=>{if(loadingTab===next){recordOpenDiagnostic('tab-load-timeout',{tabId:next.id,url:next.url});finishLoading(next,'failed')}},90000);
+    next.frame.src=next.url;
+  }
+  function queueLoad(t){
+    if(loadingTab===t){clearTimeout(loadTimer);loadTimer=null;loadingTab=null;}
+    t.loadGeneration=(t.loadGeneration||0)+1;t.state='queued';t.frame.classList.remove('is-ready');updateLoading();pumpLoads();
+  }
+  retryEl.addEventListener('click',()=>{const t=tabs.find(t=>t.id===activeId);if(t&&t.state==='failed')queueLoad(t)});
   const tabsStorageKey='nl-client-open-tabs-v1';
   const diagnosticsKey='nl-client-open-diagnostics-v1';
   const originalOpen=window.open.bind(window);
@@ -367,13 +412,16 @@ window.Dialog = function(spec, onResult){
     activeId=id;
     tabs.forEach(t=>{const on=t.id===id;t.button.classList.toggle('active',on);t.frame.classList.toggle('active',on);t.button.setAttribute('aria-selected',on?'true':'false')});
     positionWorkspace();
-    persistTabs();
+    const active=tabs.find(t=>t.id===id);
+    if(active){const b=active.button.getBoundingClientRect(),r=tabsEl.getBoundingClientRect();if(b.left<r.left)tabsEl.scrollLeft-=r.left-b.left;else if(b.right>r.right)tabsEl.scrollLeft+=b.right-r.right;}
+    updateLoading();pumpLoads();persistTabs();
   }
   function removeTab(id){
     const idx=tabs.findIndex(t=>t.id===id);if(idx<0)return;
-    const [t]=tabs.splice(idx,1);try{t.frame.src='about:blank'}catch(_){}t.button.remove();t.frame.remove();
+    try{if(tabs[idx].frame.contentWindow.nlNodeSaving)return;}catch(_){}
+    const [t]=tabs.splice(idx,1);if(loadingTab===t){clearTimeout(loadTimer);loadTimer=null;loadingTab=null;}t.button.remove();t.frame.remove();
     if(activeId===id){activeId=null;if(tabs.length)activate(tabs[Math.min(idx,tabs.length-1)].id);else workspace.style.display='none'}
-    persistTabs();
+    updateLoading();pumpLoads();persistTabs();
   }
   window.addEventListener('message', event => {
     if (event.origin !== window.location.origin) return;
@@ -398,28 +446,35 @@ window.Dialog = function(spec, onResult){
   });
   function addTab(url,name){
     const absolute=new URL(url,location.href).href;
-    if(name&&name!=='_blank'){const old=tabs.find(t=>t.name===name);if(old){recordOpenDiagnostic('tab-reused',{name,url:absolute,previousUrl:old.url});if(old.url!==absolute){old.url=absolute;old.frame.src=absolute}activate(old.id);workspace.style.display='flex';return old.frame.contentWindow}}
+    if(name&&name!=='_blank'){const old=tabs.find(t=>t.name===name);if(old){recordOpenDiagnostic('tab-reused',{name,url:absolute,previousUrl:old.url});if(old.url!==absolute){old.url=absolute;queueLoad(old)}activate(old.id);workspace.style.display='flex';return old.frame.contentWindow}}
     const id='nlw_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,7);
     const button=document.createElement('button');button.type='button';button.className='nl-window-tab';button.setAttribute('role','tab');button.setAttribute('aria-selected','false');
     const label=document.createElement('span');label.className='nl-window-tab-label';label.textContent=name&&name!=='_blank'?name:(new URL(absolute).pathname.split('/').filter(Boolean).pop()||document.title);
     const x=document.createElement('span');x.className='nl-window-tab-close';x.setAttribute('role','button');x.setAttribute('aria-label','{{ _('Close') }}');x.innerHTML='&times;';
     button.append(label,x);button.addEventListener('click',()=>activate(id));x.addEventListener('click',e=>{e.stopPropagation();removeTab(id)});
-    const frame=document.createElement('iframe');frame.className='nl-window-frame';frame.name=name||id;frame.title=label.textContent;frame.setAttribute('allow','clipboard-read; clipboard-write');frame.style.visibility='hidden';
-    const tab={id,name:name&&name!=='_blank'?name:'',url:absolute,button,frame};tabs.push(tab);tabsEl.appendChild(button);framesEl.appendChild(frame);workspace.style.display='flex';recordOpenDiagnostic('tab-created',{name:name||'_blank',url:absolute,tabId:id});activate(id);
-    frame.addEventListener('load',()=>{
+    const frame=document.createElement('iframe');frame.className='nl-window-frame';frame.name=name&&name!=='_blank'?name:id;frame.title=label.textContent;frame.setAttribute('allow','clipboard-read; clipboard-write');
+    const tab={id,name:name&&name!=='_blank'?name:'',url:absolute,button,frame,state:'new'};tabs.push(tab);tabsEl.appendChild(button);framesEl.appendChild(frame);workspace.style.display='flex';recordOpenDiagnostic('tab-created',{name:name||'_blank',url:absolute,tabId:id});activate(id);
+    frame.addEventListener('load',async()=>{
+      if(!tabs.includes(tab)||tab.state==='new'||tab.state==='queued')return;
       const child=frame.contentWindow;
+      const generation=tab.loadGeneration;
+      let loadedDocument;
+      try{if(child.location.href==='about:blank')return;loadedDocument=child.document;}catch(_){}
       try{child.opener=window;}catch(_){}
       try{child.open=(url,name,features)=>window.nlOpenWindow(url,name,features);}catch(_){}
       try{Object.defineProperty(child,'close',{configurable:true,value:()=>removeTab(id)});}catch(_){try{child.close=()=>removeTab(id)}catch(__){}}
       try{
         const style=child.document.createElement('style');style.textContent='body>nav.navbar{display:none!important} body>.container-fluid.mt-4{margin-top:0!important;padding:12px!important} .nl-menu-card{display:none!important} .row>.col-xl-3{display:none!important} .row>.col-xl-9{width:100%!important;flex:0 0 100%!important}';child.document.head.appendChild(style);
         child.document.addEventListener('click',ev=>captureAnchor(ev,child),true);
-        child.document.addEventListener('keydown',ev=>{const key=ev.key==='F5'||((ev.ctrlKey||ev.metaKey)&&String(ev.key||'').toLowerCase()==='r');if(!key)return;ev.preventDefault();ev.stopPropagation();try{child.location.reload()}catch(_){}},true);
-        if(child.document.title){label.textContent=child.document.title;persistTabs()}
+        child.document.addEventListener('keydown',ev=>{const key=ev.key==='F5'||((ev.ctrlKey||ev.metaKey)&&String(ev.key||'').toLowerCase()==='r');if(!key)return;ev.preventDefault();ev.stopPropagation();if(child.nlNodeSaving)return;try{child.location.reload()}catch(_){}},true);
+        if(child.document.title){label.textContent=child.document.title.replace(/^NodaLogic Client\s*[—–-]\s*/i,'');frame.title=label.textContent;persistTabs()}
       }catch(_){}
-      frame.style.visibility='visible';
+      try{await child.nlWorkspaceInitialReady}catch(_){}
+      if(!tabs.includes(tab)||tab.state==='queued'||generation!==tab.loadGeneration)return;
+      try{if(loadedDocument&&child.document!==loadedDocument)return;}catch(_){}
+      recordOpenDiagnostic('tab-loaded',{tabId:id,url:tab.url});finishLoading(tab,'ready');
     });
-    frame.src=absolute;
+    queueLoad(tab);
     return frame.contentWindow;
   }
   window.nlOpenWindow=(url,name,features)=>{
@@ -431,14 +486,16 @@ window.Dialog = function(spec, onResult){
     return originalOpen(url,name,features);
   };
   window.open=function(url,name,features){return window.nlOpenWindow(url,name,features)};
-  closeAll.addEventListener('click',()=>{tabs.slice().forEach(t=>removeTab(t.id));workspace.style.display='none'});
+  closeAll.addEventListener('click',()=>{const keep=tabs.filter(t=>{try{return !!t.frame.contentWindow.nlNodeSaving}catch(_){return false}});clearTimeout(loadTimer);loadTimer=null;loadingTab=null;for(const t of tabs.slice()){if(!keep.includes(t)){t.button.remove();t.frame.remove()}}tabs.splice(0,tabs.length,...keep);activeId=null;if(tabs.length)activate(tabs[0].id);else workspace.style.display='none';updateLoading();persistTabs()});
   document.addEventListener('keydown',e=>{
     const reloadKey=e.key==='F5'||((e.ctrlKey||e.metaKey)&&String(e.key||'').toLowerCase()==='r');
     if(!reloadKey)return;
     const current=tabs.find(t=>t.id===activeId);
     if(!current)return;
     e.preventDefault();e.stopPropagation();
-    try{current.frame.contentWindow.location.reload()}catch(_){current.frame.src=current.url}
+    try{if(current.frame.contentWindow.nlNodeSaving)return;}catch(_){}
+    if(current.state!=='ready'){queueLoad(current);return;}
+    try{current.frame.contentWindow.location.reload()}catch(_){queueLoad(current)}
   },true);
   window.addEventListener('resize',positionWorkspace);
   window.addEventListener('scroll',positionWorkspace,true);
@@ -459,7 +516,9 @@ window.Dialog = function(spec, onResult){
     if(e.origin!==location.origin||!e.data||e.data.type!=='nl_close_window')return;
     const t=tabs.find(x=>x.frame.contentWindow===e.source);if(t)removeTab(t.id);
   });
-  try{
+  // Restore tabs only on the workspace page. Utility pages (settings, repo,
+  // etc.) have no sidebar, so restored frames would cover their content.
+  if(document.querySelector('.nl-menu-card'))try{
     const restored=JSON.parse(sessionStorage.getItem(tabsStorageKey)||'null');
     if(restored&&Array.isArray(restored.tabs)&&restored.tabs.length){
       sessionStorage.removeItem(tabsStorageKey);

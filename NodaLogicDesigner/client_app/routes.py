@@ -27,7 +27,7 @@ from flask import Blueprint, abort, flash, jsonify, redirect, render_template, r
 from markupsafe import escape
 from html import unescape
 from flask_login import current_user, login_required
-from flask_babel import _
+from flask_babel import _, get_locale
 from functools import wraps
 from contextlib import contextmanager
 from werkzeug.security import check_password_hash
@@ -4584,6 +4584,10 @@ def _nodes_storage_page(config_uid: str, class_name: str, *, offset: int, limit:
                 node_cls = _load_server_node_class(config_uid, class_name)
                 finder = getattr(node_cls, "find_ids_by_index_filters", None)
                 ids = finder(index_filters, config_uid, limit=offset + limit) if callable(finder) else []
+            except (ValueError, RuntimeError):
+                if any(str(flt.get("filter_type") or "").lower() == "date" for flt in index_filters):
+                    raise
+                ids = []
             except Exception:
                 ids = []
             return fetch_items_by_ids(ids)
@@ -4602,17 +4606,8 @@ def _nodes_storage_page(config_uid: str, class_name: str, *, offset: int, limit:
                 return fetch_items_by_ids(indexed_ids)
 
         if not q_raw:
-            cur.execute(
-                f"SELECT value FROM {table} ORDER BY key LIMIT ? OFFSET ?",
-                (limit, offset),
-            )
-            rows = cur.fetchall()
-            items = []
-            for (val_blob,) in rows:
-                obj = unpack(val_blob)
-                if obj is not None:
-                    items.append(obj)
-            return items
+            order_path = os.path.join("node_storage", f"{class_name}_{config_uid}__creation_order.sqlite")
+            return _nodes_mod._ordered_index.creation_page(order_path, db_path, offset=offset, limit=limit)["items"]
 
         # slow path: q scan
         cur.execute(f"SELECT value FROM {table}")
@@ -4699,15 +4694,18 @@ def _fetch_nodes_for_class(repo: models.Repo, *, config_uid: str, class_name: st
             repo,
             f"/api/config/{config_uid}/node/{class_name}/page",
             params=({"offset": 0, "limit": limit, "q": q} if q else {"offset": 0, "limit": limit})
+            | {"order": "created"}
             | ({"index_filters": json.dumps(index_filters, ensure_ascii=False)} if index_filters else {})
             | ({"index_name": index_name, "index_value": index_value} if index_name and index_value != "" else {}),
         )
         items = payload.get("items", [])
         return items if isinstance(items, list) else []
-    except Exception:
+    except Exception as exc:
         # Advanced section filters must never degrade to a full-node JSON scan
         # or silently return unfiltered data from an older remote server.
         if index_filters:
+            if any(str(flt.get("filter_type") or "").lower() == "date" for flt in index_filters):
+                raise RuntimeError(f"Date index request failed: {exc}") from exc
             return []
         # Legacy fallback is retained for existing callers/configurations.
         try:
@@ -5769,6 +5767,17 @@ def _ngenie_compact_active():
 
 
 def _ngenie_call_deepseek(messages: List[Dict[str, str]]) -> Dict[str, Any]:
+    if has_request_context() and request.endpoint == "client.api_ngenie_chat":
+        language = "Russian" if str(get_locale() or "en").lower().startswith("ru") else "English"
+        policy = (f"Human-facing output language: {language}. Use it for replies, summaries, "
+                  "clarification captions, report titles, HTML labels and operation notes, unless the user "
+                  "explicitly requests a different language. Do not translate existing user data, class/field "
+                  "identifiers, enum values, JSON keys, or the execution contract.")
+        messages = [dict(message) for message in messages]
+        if messages and messages[0].get("role") == "system":
+            messages[0]["content"] = str(messages[0].get("content") or "") + "\n\n" + policy
+        else:
+            messages.insert(0, {"role": "system", "content": policy})
     selection = getattr(g, "ngenie_provider", None) if has_request_context() else None
     if selection and selection["provider"] == "litertlm":
         from ai_engine.inference import chat_completion
@@ -6177,7 +6186,13 @@ def _ngenie_projection_parameter_fields_from_layout(layout: Any) -> List[Dict[st
             return
         typ = str(value.get("type") or "").strip()
         field_id = str(value.get("id") or "").strip()
-        if field_id and typ in {"Input", "TextInput", "CheckBox", "Spinner", "NodeInput", "DatasetInput", "DatasetField"} and field_id not in seen:
+        if typ == "Period":
+            for key, default, label in (("from_id", "date_from", "С"), ("to_id", "date_to", "По")):
+                period_id = str(value.get(key) or default).strip()
+                if period_id and period_id not in seen:
+                    seen.add(period_id)
+                    fields.append({"id": period_id, "caption": label, "type": "date"})
+        if field_id and typ in {"Input", "TextInput", "CheckBox", "Spinner", "ToggleButtons", "NodeInput", "DatasetInput", "DatasetField"} and field_id not in seen:
             seen.add(field_id)
             input_type = str(value.get("input_type") or "").strip().upper()
             if typ == "CheckBox":
@@ -7868,7 +7883,7 @@ def _ngenie_handler_blocking_messages(result: Dict[str, Any]) -> List[str]:
             continue
         status = _ngenie_handler_item_status(item)
         if status in {"not_found", "notfound", "fail", "failed", "error"}:
-            msg = str(item.get("message") or item.get("reply") or item.get("reason") or "Объект не найден").strip()
+            msg = str(item.get("message") or item.get("reply") or item.get("reason") or _("Объект не найден")).strip()
             if msg:
                 messages.append(msg)
     return messages
@@ -7887,7 +7902,7 @@ def _ngenie_handler_ambiguities_to_clarifications(result: Dict[str, Any], config
         candidates = item.get("candidates") if isinstance(item.get("candidates"), list) else []
         raw.append({
             "id": str(item.get("id") or f"handler_clarify_{idx}"),
-            "question": str(item.get("question") or item.get("title") or "Уточните вариант"),
+            "question": str(item.get("question") or item.get("title") or _("Уточните вариант")),
             "reason": str(item.get("reason") or item.get("message") or ""),
             "class_name": cls,
             "config_uid": cu,
@@ -8649,11 +8664,11 @@ def _ngenie_execute_operations(raw_ops: Any, config_uid: str = "", node_context:
             cls = str(op.get("class_name") or op.get("class") or "").strip()
             repo, cls_cfg, cls_name = _ngenie_find_class(cu, cls, lookup)
             if not repo or not cls_cfg:
-                notes.append(f"Не найден класс {cls}")
+                notes.append(_("Не найден класс %(cls)s", cls=cls))
                 continue
             if not _ngenie_may_create_class(cls_name, cls_cfg, lookup, allow_catalog_create):
                 role_label = _ngenie_role_label(_ngenie_class_role(cls_cfg))
-                notes.append(f"Нельзя создать {role_label} {cls_name}: создание справочников/служебных классов выключено или запрещено ролью класса.")
+                notes.append(_("Нельзя создать %(role)s %(cls)s: создание справочников/служебных классов выключено или запрещено ролью класса.", role=role_label, cls=cls_name))
                 continue
             data = dict(op.get("data") or {}) if isinstance(op.get("data"), dict) else {}
             op_attachments = op.get("attachments") if isinstance(op.get("attachments"), list) else (attachments_list if op.get("attach_files") or op.get("attachFiles") else [])
@@ -8661,14 +8676,14 @@ def _ngenie_execute_operations(raw_ops: Any, config_uid: str = "", node_context:
             if op_attachments:
                 data, used_attach_field, attach_count = _ngenie_apply_attachments_to_data(cls_cfg, data, op_attachments, field=attach_field, append=True)
                 if attach_count and used_attach_field:
-                    notes.append(f"Файлы добавлены в {cls_name}.{used_attach_field}: {attach_count}")
+                    notes.append(_("Файлы добавлены в %(cls)s.%(field)s: %(count)s", cls=cls_name, field=used_attach_field, count=attach_count))
             data, delayed, ref_notes = _ngenie_resolve_refs(repo, cls_cfg, data, lookup, allow_catalog_create=allow_catalog_create)
             delayed.extend(_ngenie_extra_table_rows_from_operation(op, cls_cfg))
             notes.extend(ref_notes)
             uid = _ngenie_create_node(repo, cls_name, data)
             object_uids.append(uid)
             title = _ngenie_node_title(data) or uid
-            notes.append(f"Создан {cls_name}: {title}")
+            notes.append(_("Создан %(cls)s: %(title)s", cls=cls_name, title=title))
             for d in delayed:
                 parent_data, child_uids, child_notes = _ngenie_append_table_rows(repo, cls_name, uid, data, d.get("field"), d.get("rows") or [], lookup, allow_catalog_create=allow_catalog_create)
                 object_uids.extend(child_uids)
@@ -8683,11 +8698,11 @@ def _ngenie_execute_operations(raw_ops: Any, config_uid: str = "", node_context:
             cls = str(op.get("class_name") or op.get("class") or "").strip()
             repo, cls_cfg, cls_name = _ngenie_find_class(cu, cls, lookup)
             if not repo or not cls_cfg:
-                notes.append(f"Не найден класс {cls}")
+                notes.append(_("Не найден класс %(cls)s", cls=cls))
                 continue
             updates = op.get("updates") if isinstance(op.get("updates"), list) else op.get("items")
             if not isinstance(updates, list):
-                notes.append(f"Для массового изменения {cls_name} не передан список updates")
+                notes.append(_("Для массового изменения %(cls)s не передан список updates", cls=cls_name))
                 continue
             changed_count = 0
             skipped_count = 0
@@ -8741,12 +8756,12 @@ def _ngenie_execute_operations(raw_ops: Any, config_uid: str = "", node_context:
                     )
                     object_uids.extend(child_uids)
                     notes.extend(child_notes)
-            notes.append(f"Изменено узлов {cls_name}: {changed_count}")
+            notes.append(_("Изменено узлов %(cls)s: %(count)s", cls=cls_name, count=changed_count))
             if skipped_count:
-                notes.append(f"Пропущено узлов {cls_name}: {skipped_count}")
+                notes.append(_("Пропущено узлов %(cls)s: %(count)s", cls=cls_name, count=skipped_count))
         elif tool == "update_current_node":
             if not current_repo or not current_class or not current_id:
-                notes.append("Нет текущего узла для изменения")
+                notes.append(_("Нет текущего узла для изменения"))
                 continue
             patch = dict(op.get("data") or {}) if isinstance(op.get("data"), dict) else {}
             cls_cfg = (((get_parsed_config(current_repo, models.db) or {}).get("classes") or {}).get(current_class) or {})
@@ -8757,13 +8772,13 @@ def _ngenie_execute_operations(raw_ops: Any, config_uid: str = "", node_context:
                 patch_base.update(patch)
                 patch, used_attach_field, attach_count = _ngenie_apply_attachments_to_data(cls_cfg, patch_base, op_attachments, field=attach_field, append=True)
                 if attach_count and used_attach_field:
-                    notes.append(f"Файлы добавлены в {current_class}.{used_attach_field}: {attach_count}")
+                    notes.append(_("Файлы добавлены в %(cls)s.%(field)s: %(count)s", cls=current_class, field=used_attach_field, count=attach_count))
             patch, delayed, ref_notes = _ngenie_resolve_refs(current_repo, cls_cfg, patch, lookup, allow_catalog_create=allow_catalog_create)
             notes.extend(ref_notes)
             changed_current = _ngenie_update_node(current_repo, current_class, current_id, patch)
             current_data = changed_current
             object_uids.append(_nodes_mod.normalize_own_uid(current_repo.config_uid, current_class, _nodes_mod.extract_internal_id(current_id)))
-            notes.append("Текущий узел изменён")
+            notes.append(_("Текущий узел изменён"))
             for d in delayed:
                 current_data, child_uids, child_notes = _ngenie_append_table_rows(current_repo, current_class, current_id, current_data, d.get("field"), d.get("rows") or [], lookup, allow_catalog_create=allow_catalog_create)
                 object_uids.extend(child_uids)
@@ -8790,7 +8805,7 @@ def _ngenie_execute_operations(raw_ops: Any, config_uid: str = "", node_context:
                     target_data = last_created_data
                     target_is_current = False
                 else:
-                    notes.append("Нет текущего узла для добавления строк")
+                    notes.append(_("Нет текущего узла для добавления строк"))
                     continue
             if not field:
                 cls_cfg_for_rows = (((get_parsed_config(target_repo, models.db) or {}).get("classes") or {}).get(target_class) or {})
@@ -8805,7 +8820,7 @@ def _ngenie_execute_operations(raw_ops: Any, config_uid: str = "", node_context:
                 last_created_data = new_parent_data
             object_uids.extend(child_uids)
             notes.extend(child_notes)
-            notes.append(f"Добавлены строки в {field}: {len(rows)}")
+            notes.append(_("Добавлены строки в %(field)s: %(count)s", field=field, count=len(rows)))
         elif tool in {"attach_files", "attachFiles", "add_files", "addFiles"}:
             target_repo = current_repo
             target_class = current_class
@@ -8823,21 +8838,21 @@ def _ngenie_execute_operations(raw_ops: Any, config_uid: str = "", node_context:
                 except Exception:
                     pass
             if not target_repo or not target_class or not target_id:
-                notes.append("Нет узла для добавления файлов")
+                notes.append(_("Нет узла для добавления файлов"))
                 continue
             cls_cfg = (((get_parsed_config(target_repo, models.db) or {}).get("classes") or {}).get(target_class) or {})
             op_attachments = op.get("attachments") if isinstance(op.get("attachments"), list) else attachments_list
             field = op.get("field") or op.get("file_field") or op.get("fileField") or op.get("gallery_field") or op.get("galleryField") or ""
             patch, used_attach_field, attach_count = _ngenie_apply_attachments_to_data(cls_cfg, target_data or {}, op_attachments, field=field, append=True)
             if not attach_count or not used_attach_field:
-                notes.append("Файлы не добавлены: нет вложений или FileGallery/MediaGallery поля")
+                notes.append(_("Файлы не добавлены: нет вложений или FileGallery/MediaGallery поля"))
                 continue
             changed = _ngenie_update_node(target_repo, target_class, target_id, patch)
             if target_repo == current_repo and target_class == current_class and _nodes_mod.extract_internal_id(target_id) == _nodes_mod.extract_internal_id(current_id):
                 current_data = changed
                 changed_current = current_data
             object_uids.append(_nodes_mod.normalize_own_uid(target_repo.config_uid, target_class, _nodes_mod.extract_internal_id(target_id)))
-            notes.append(f"Файлы добавлены в {target_class}.{used_attach_field}: {attach_count}")
+            notes.append(_("Файлы добавлены в %(cls)s.%(field)s: %(count)s", cls=target_class, field=used_attach_field, count=attach_count))
     base_repo = None
     if object_uids:
         first_uid = object_uids[0]
@@ -9444,7 +9459,7 @@ def ngenie_page():
     repos = models.Repo.query.filter_by(user_id=_ngenie_effective_user_id()).order_by(models.Repo.name.asc(), models.Repo.id.asc()).all()
     return render_template(
         "client/ngenie.html",
-        title=f"{APP_TITLE} — nGenie",
+        title="nGenie",
         repos=repos,
         purple=NGENIE_PURPLE,
         api_chat=url_for("client.api_ngenie_chat"),
@@ -9622,7 +9637,7 @@ def api_ngenie_chat():
     if not message:
         return jsonify({"ok": False, "error": "empty message"}), 400
     if not config_uid:
-        return jsonify(ok=False, error="Выберите одну конфигурацию"), 400
+        return jsonify(ok=False, error=_("Выберите одну конфигурацию")), 400
     if config_uid and not models.Repo.query.filter_by(user_id=current_user.id, config_uid=config_uid).first():
         return jsonify({"ok": False, "error": "configuration not found"}), 404
     try:
@@ -9781,7 +9796,7 @@ def api_ngenie_chat():
                 if handler_clarifications:
                     return jsonify({
                         "ok": True,
-                        "reply": str(answer.get("reply") or "Нужно уточнение выбора."),
+                        "reply": str(answer.get("reply") or _("Нужно уточнение выбора.")),
                         "clarifications": handler_clarifications,
                         "created_objects": [],
                         "node_data": None,
@@ -9869,7 +9884,7 @@ def api_ngenie_chat():
             has_selectable_clarification = any(not bool(g.get("display_only")) for g in clarifications if isinstance(g, dict))
             return jsonify({
                 "ok": True,
-                "reply": reply or ("Нужно уточнение выбора." if has_selectable_clarification else "Показал найденные варианты."),
+                "reply": reply or (_("Нужно уточнение выбора.") if has_selectable_clarification else _("Показал найденные варианты.")),
                 "clarifications": clarifications,
                 "created_objects": [],
                 "node_data": None,
@@ -9904,7 +9919,7 @@ def api_ngenie_chat():
             # Do not create/show configuration-level reports here; list/search results
             # should be returned through display_requests instead.
             if not reply:
-                reply = "В форме узла отчёт/проекцию не создаю. Для списка узлов попроси показать кандидатов в чате."
+                reply = _("В форме узла отчёт/проекцию не создаю. Для списка узлов попроси показать кандидатов в чате.")
             method_code = ""
             analysis_html = ""
         if method_code:
@@ -9975,7 +9990,7 @@ def api_ngenie_chat():
             })
         return jsonify({
             "ok": True,
-            "reply": reply or "Готово.",
+            "reply": reply or _("Готово."),
             "created_objects": exec_result.get("objects") or [],
             "node_data": exec_result.get("node_data"),
             "layout_html": layout_html,
@@ -11143,6 +11158,7 @@ def _inject_globals():
     return {
         "nl_css": DEFAULT_NL_CSS,
         "client_app_title": APP_TITLE,
+        "client_ui_lang": "ru" if str(get_locale()).lower().startswith("ru") else "en",
         "scanner_ws_url": scanner_ws_url,
         "scanner_ws_enabled": scanner_ws_enabled,
         "ngenie_enabled": _client_ngenie_enabled(),
@@ -11178,7 +11194,7 @@ def sections_home():
     if not sections:
         return render_template(
             "client/section.html",
-            title=f"{APP_TITLE} — Sections",
+            title=_("Sections"),
             repos=repos,
             sections=[],
             menu_groups={},
@@ -12661,7 +12677,7 @@ def _reactive_layout_field_meta(parsed: Dict[str, Any], class_name: str) -> Dict
             spec = None
 
     field_types = {
-        "Input", "TextInput", "Switch", "CheckBox", "Spinner", "NodeInput",
+        "Input", "TextInput", "Switch", "CheckBox", "Spinner", "ToggleButtons", "NodeInput",
         "DatasetInput", "DatasetField", "ExtensionPicture", "ExtensionGeoTag", "Reactive",
     }
 
@@ -12674,6 +12690,11 @@ def _reactive_layout_field_meta(parsed: Dict[str, Any], class_name: str) -> Dict
             return
         typ = str(obj.get("type") or "")
         fid = str(obj.get("id") or "").strip()
+        if typ == "Period":
+            for key, default in (("from_id", "date_from"), ("to_id", "date_to")):
+                period_id = str(obj.get(key) or default).strip()
+                if period_id:
+                    out.setdefault(period_id, period_id)
         if fid and typ in field_types:
             out.setdefault(fid, str(obj.get("caption") or fid))
         for key in ("value", "layout"):
@@ -13842,7 +13863,7 @@ def section_view(section_code: str):
 
     return render_template(
         "client/section.html",
-        title=f"{APP_TITLE} — {sec_name}",
+        title=str(sec_name),
         repos=repos,
         sections=sections,
         menu_groups=menu_groups,
@@ -13908,7 +13929,7 @@ def api_available_configs():
 @login_required
 def repos_manage():
     repos = models.Repo.query.filter_by(user_id=_ngenie_effective_user_id()).order_by(models.Repo.id.desc()).all()
-    return render_template("client/repos.html", title=f"{APP_TITLE} — Репозитории", repos=repos)
+    return render_template("client/repos.html", title=_("Repo"), repos=repos)
 
 
 @client_bp.route("/settings", methods=["GET", "POST"])
@@ -13938,7 +13959,7 @@ def client_settings():
 
     return render_template(
         "client/settings.html",
-        title=f"{APP_TITLE} — Settings",
+        title=_("Settings"),
         scanner_ws_url=_get_setting("scanner_ws_url", "ws://127.0.0.1:8765"),
         scanner_ws_enabled=(_get_setting("scanner_ws_enabled", "1") not in ("0", "false", "False", "no", "off")),
         ngenie_enabled=_client_ngenie_enabled(),
@@ -14155,6 +14176,86 @@ def repos_refresh_all():
     flash(f"Configurations have been updated: ok={ok}, fail={fail}", "success" if fail == 0 else "info")
     #return redirect(url_for("client.repos_manage"))
     return jsonify({"ok": True, "message": "Configurations have been updated"}), 200
+
+
+def _section_table_field_value(repo, parsed, data, field, shared_cache):
+    """Use the same class record_view as covers for section table references.
+
+    Only actual, accessible Node UIDs are resolved. Existing human captions
+    are preferred; unrelated text, empty fields and broken links are kept.
+    The cache lives for one section request and never changes stored data.
+    """
+    raw = data.get(field)
+    view = data.get(field + "_view")
+    value = view if view not in (None, "") else raw
+    # A configured column may already point at the companion field itself.
+    if field.endswith("_view"):
+        raw = data.get(field[:-5]) or raw
+        view = value
+    if not isinstance(raw, str) or "$" not in raw:
+        return value
+    try:
+        uid_cfg, cls_name, internal_id = _nodes_mod.parse_uid_any(raw)
+        cfg_uid = str(uid_cfg or repo.config_uid or "")
+        if not cfg_uid or not cls_name or not internal_id:
+            return value
+        if not _link_view_needs_resolution(view, raw, cls_name):
+            return value
+        key = (cfg_uid, cls_name, internal_id)
+        views = shared_cache.setdefault("section_table_node_views", {})
+        if key in views:
+            return views[key] if views[key] is not None else value
+        views[key] = None  # cache misses as well as successful lookups
+        if cls_name == "_User":
+            caption = _client_system_user_view(raw)
+            if caption:
+                views[key] = caption
+                return caption
+            return value
+        if not _client_user_can_access_config(cfg_uid, current_user) or not _client_user_can_access_class(cfg_uid, cls_name, current_user):
+            return value
+        parsed_cache = shared_cache.setdefault("parsed_by_config", {})
+        parsed_cache.setdefault(str(repo.config_uid or ""), parsed or {})
+        target_repo = repo if cfg_uid == str(repo.config_uid or "") else None
+        if target_repo is None and cfg_uid not in parsed_cache:
+            target_repo = models.Repo.query.filter_by(user_id=repo.user_id, config_uid=cfg_uid).first()
+            if target_repo is not None:
+                parsed_cache[cfg_uid] = get_parsed_config(target_repo, models.db) or {}
+            else:
+                cfg = fetch_config_from_local_db(cfg_uid, user=current_user)
+                parsed_cache[cfg_uid] = build_parsed_config(cfg or {}) if cfg else {}
+        target_parsed = parsed_cache.get(cfg_uid) or {}
+        if cls_name not in (target_parsed.get("classes") or {}):
+            return value
+        linked_data = _node_storage_data_direct(cfg_uid, cls_name, internal_id, shared_cache.setdefault("node_data", {}))
+        if linked_data is None:
+            # The parsed configuration may have been cached by a card render,
+            # independently of the repository needed for a remote read.
+            if target_repo is None:
+                repo_cache = shared_cache.setdefault("section_table_repos", {})
+                if cfg_uid not in repo_cache:
+                    repo_cache[cfg_uid] = models.Repo.query.filter_by(user_id=repo.user_id, config_uid=cfg_uid).first()
+                target_repo = repo_cache[cfg_uid]
+            if target_repo is not None and not _is_local_repo(target_repo):
+                linked_data = _fetch_node_data_for_repo(target_repo, cls_name, internal_id)
+        if not isinstance(linked_data, dict) or not linked_data:
+            return value
+        if not _client_user_can_access_node(cfg_uid, cls_name, internal_id, linked_data, user=current_user):
+            return value
+        caption = _render_class_record_view(target_parsed, cls_name, internal_id, linked_data)
+        if caption and caption != internal_id and _link_view_needs_resolution(caption, raw, cls_name):
+            # A legacy saved _view can itself be a UID. Recompute from the
+            # configured record_view without changing the source node.
+            clean = dict(linked_data)
+            clean.pop("_view", None)
+            caption = _render_class_record_view(target_parsed, cls_name, internal_id, clean)
+        if caption:
+            views[key] = caption
+            return caption
+    except Exception:
+        # A bad reference must not prevent the entire section from rendering.
+        pass
+    return value
 
 
 def _parse_display_image_table(spec: str, data: Dict[str, Any]) -> Tuple[List[str], Dict[str, str]]:
@@ -14443,7 +14544,7 @@ def api_section_data():
             out.append((t, field, is_field))
         return out
 
-    def build_table_values(spec: str, data: dict) -> Tuple[List[str], Dict[str, str]]:
+    def build_table_values(spec: str, data: dict, repo, parsed, shared_cache) -> Tuple[List[str], Dict[str, str]]:
         specs = parse_table_spec(spec)
         headers = []
         values = {}
@@ -14451,11 +14552,7 @@ def api_section_data():
             title = title or ""
             headers.append(title)
             if is_field:
-                # NodeInput/NodeLink fields keep the raw UID in <field> and the
-                # human-readable caption in <field>_view.  A table cover should
-                # show the caption whenever it is available.
-                view_value = data.get(key_or_val + "_view")
-                v = view_value if view_value not in (None, "") else data.get(key_or_val)
+                v = _section_table_field_value(repo, parsed, data, key_or_val, shared_cache)
                 if v is None:
                     s = ""
                 else:
@@ -14686,7 +14783,7 @@ def api_section_data():
                 #     display_image_html = ""
 
                 # table values (display_image_table spec)
-                tv_headers, tv = build_table_values(cover_table_layout, data)
+                tv_headers, tv = build_table_values(cover_table_layout, data, repo, parsed, repo_render_cache)
                 for h in tv_headers:
                     if h not in table_headers_set:
                         table_headers_set.add(h)
@@ -14716,17 +14813,20 @@ def api_section_data():
                 continue
 
             # data_node
-            nodes = _fetch_nodes_for_class(
-                repo,
-                config_uid=repo.config_uid,
-                class_name=cn,
-                q=q,
-                limit=DEFAULT_LIMIT_PER_CLASS,
-                index_name=index_name,
-                index_value=index_value,
-                index_filters=index_filters,
-                parsed_config=parsed,
-            )
+            try:
+                nodes = _fetch_nodes_for_class(
+                    repo,
+                    config_uid=repo.config_uid,
+                    class_name=cn,
+                    q=q,
+                    limit=DEFAULT_LIMIT_PER_CLASS,
+                    index_name=index_name,
+                    index_value=index_value,
+                    index_filters=index_filters,
+                    parsed_config=parsed,
+                )
+            except (ValueError, RuntimeError) as exc:
+                return jsonify({"ok": False, "error": str(exc)}), 409
             for n in nodes:
                 data = n.get("_data") or {}
                 node_id = n.get("_id") or data.get("_id") or ""
@@ -14753,7 +14853,7 @@ def api_section_data():
                 #     display_image_html = ""
 
                 # table values (display_image_table spec)
-                tv_headers, tv = build_table_values(cover_table_layout, data)
+                tv_headers, tv = build_table_values(cover_table_layout, data, repo, parsed, repo_render_cache)
                 for h in tv_headers:
                     if h not in table_headers_set:
                         table_headers_set.add(h)
@@ -14767,6 +14867,7 @@ def api_section_data():
                     "data": data,
                     "class_key": f"{int(repo.id)}:{cn}",
                     "is_custom_process": False,
+                    "_created_at": n.get("_created_at") or "",
                     "is_projection": False,
                     "projection_type": "",
                     "display_image_html": display_image_html,
@@ -14864,7 +14965,13 @@ def api_section_data():
     if is_dashboard:
         merged.sort(key=lambda it: (0 if bool(it.get("dashboard_top")) else 1, sort_key(it)))
     elif not ranked_search_active:
-        merged.sort(key=sort_key, reverse=any_desc)
+        if any("_sort_string" in (it.get("data") or {}) or "_sort_string_desc" in (it.get("data") or {}) for it in merged):
+            merged.sort(key=sort_key, reverse=any_desc)
+        else:
+            merged.sort(key=lambda it: (
+                _nodes_mod._ordered_index.creation_key({"_data": it.get("data") or {}, "_created_at": it.get("_created_at")}),
+                str(it.get("repo_uid") or ""), str(it.get("class") or ""), str(it.get("id") or "")
+            ), reverse=True)
 
     return jsonify(_client_section_json_safe({
         "ok": True,
@@ -16787,8 +16894,10 @@ def api_node_movements():
         if callable(movements_for_document):
             document = _movement_node_candidates(repo.config_uid, class_name, node_id)["full_uid"]
             cost_result = movements_for_document(repo.config_uid, document)
+    from save_metrics import latest as latest_save_metrics
     return jsonify({
         "ok": True,
+        "save_timing": latest_save_metrics(repo.config_uid, class_name, node_id) if not is_raw_node else None,
         "quant_ledger": quant_result,
         "cost_graph": cost_result,
         "transactions": transaction_result,

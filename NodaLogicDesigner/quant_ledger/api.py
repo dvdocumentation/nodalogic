@@ -27,6 +27,11 @@ committed together.  Several moves may optionally be wrapped in
 
 from __future__ import annotations
 
+from save_metrics import timed as _save_timed
+
+import threading
+import weakref
+
 import hashlib
 import json
 import math
@@ -195,10 +200,27 @@ def _resource_columns(prefix: str = "resource") -> List[str]:
     return [f"{prefix}{i}" for i in range(1, MAX_RESOURCES + 1)]
 
 
+_SCHEMA_READY_ENGINES = weakref.WeakSet()
+_SCHEMA_INIT_LOCK = threading.RLock()
+
+
 def ensure_schema() -> None:
-    """Create ledger tables and indexes if this optional package is present."""
-    global _ENGINE_OVERRIDE
+    """Initialize a file-backed engine once; keep DDL out of ordinary reads."""
     engine = _engine()
+    # SQLite in-memory databases can be different per pooled connection/thread.
+    if engine.url.database in (None, '', ':memory:'):
+        _ensure_schema_for_engine(engine)
+        return
+    if engine in _SCHEMA_READY_ENGINES:
+        return
+    with _SCHEMA_INIT_LOCK:
+        if engine not in _SCHEMA_READY_ENGINES:
+            _ensure_schema_for_engine(engine)
+            _SCHEMA_READY_ENGINES.add(engine)
+
+
+def _ensure_schema_for_engine(engine) -> None:
+    global _ENGINE_OVERRIDE
     # Cache the already-resolved Flask-SQLAlchemy engine. Server handlers may
     # later run in worker threads where Flask's application context is not
     # propagated, but the Engine itself is safe to reuse.
@@ -262,9 +284,29 @@ def ensure_schema() -> None:
         conn.exec_driver_sql(
             f"CREATE INDEX IF NOT EXISTS ix_ql_movement_operation ON {MOVEMENT_TABLE}(scope, operation_id)"
         )
+        conn.exec_driver_sql(f"CREATE INDEX IF NOT EXISTS ix_ql_document ON {MOVEMENT_TABLE}(scope,json_extract(details_json,'$.doc_id'))")
         conn.exec_driver_sql(
             f"CREATE INDEX IF NOT EXISTS ix_ql_balance_selector ON {BALANCE_TABLE}(scope, space, selector_hash, quant_hash)"
         )
+        conn.exec_driver_sql(f"CREATE INDEX IF NOT EXISTS ix_ql_balance_quant ON {BALANCE_TABLE}(scope,space,quant)")
+        # Document lookups must not scan the complete space's JSON history.
+        conn.exec_driver_sql(
+            f"CREATE INDEX IF NOT EXISTS ix_ql_movement_doc ON {MOVEMENT_TABLE}"
+            "(scope, space, json_extract(details_json, '$.doc_id'), period, id)"
+        )
+
+        conn.exec_driver_sql("CREATE TABLE IF NOT EXISTS nl_ql_dirty(scope TEXT,space TEXT,quant TEXT,PRIMARY KEY(scope,space,quant))")
+        conn.exec_driver_sql("CREATE TABLE IF NOT EXISTS nl_ql_meta(key TEXT PRIMARY KEY)")
+        conn.exec_driver_sql("CREATE TABLE IF NOT EXISTS nl_ql_watch(scope TEXT,space TEXT,PRIMARY KEY(scope,space))")
+        if not conn.exec_driver_sql("SELECT 1 FROM nl_ql_meta WHERE key='dirty-watch-v2'").first():
+            for event in ('insert','delete','update'):conn.exec_driver_sql('DROP TRIGGER IF EXISTS nl_ql_dirty_'+event)
+            conn.exec_driver_sql('DELETE FROM nl_ql_dirty WHERE NOT EXISTS (SELECT 1 FROM nl_ql_watch w WHERE w.scope=nl_ql_dirty.scope AND w.space=nl_ql_dirty.space)')
+            conn.exec_driver_sql("INSERT INTO nl_ql_meta VALUES ('dirty-watch-v2')")
+        for event, refs in [('INSERT',['NEW']),('DELETE',['OLD']),('UPDATE',['OLD','NEW'])]:
+            body=' '.join("INSERT OR IGNORE INTO nl_ql_dirty SELECT "+ref+".scope,"+ref+".space,"+ref+".quant WHERE EXISTS (SELECT 1 FROM nl_ql_watch WHERE scope="+ref+".scope AND space="+ref+".space);" for ref in refs)
+            conn.exec_driver_sql("CREATE TRIGGER IF NOT EXISTS nl_ql_dirty_"+event.lower()+" AFTER "+event+" ON "+MOVEMENT_TABLE+" BEGIN "+body+" END")
+        from .turnovers import ensure as ensure_turnovers
+        ensure_turnovers(conn,MOVEMENT_TABLE,MAX_RESOURCES)
 
 
 def _json_default(value: Any) -> Any:
@@ -557,6 +599,7 @@ class LedgerTransaction:
         self._failure = None
         self._changed_spaces: set[str] = set()
 
+    @_save_timed("QuantLedger begin")
     def __enter__(self) -> "LedgerTransaction":
         if self._connection is not None:
             raise QuantLedgerError("Transaction is already open")
@@ -570,6 +613,7 @@ class LedgerTransaction:
         self._connection = connection
         return self
 
+    @_save_timed("QuantLedger commit/rollback")
     def __exit__(self, exc_type, exc, tb) -> bool:
         if self._connection is None:
             return False
@@ -584,7 +628,7 @@ class LedgerTransaction:
             self._connection.close()
             self._connection = None
             self._closed = True
-        if committed_spaces:
+        if committed_spaces and not hasattr(self,"_deferred_checks"):
             try:
                 import reactive
                 for space in committed_spaces:
@@ -618,6 +662,7 @@ class LedgerTransaction:
                     (self.scope,operation_id))
         return cur.fetchone() is not None
 
+    @_save_timed("QuantLedger move")
     def move(
         self,
         space: str,
@@ -636,6 +681,15 @@ class LedgerTransaction:
         if self._failed:
             raise QuantLedgerError("Transaction is marked for rollback after a failed move")
         try:
+            if hasattr(self, '_deferred_checks'):
+                import accounting_unit
+                unit=accounting_unit.current()
+                checks=_nonnegative_indices(allow_negative=allow_negative,nonnegative_resources=nonnegative_resources)
+                unit.before_operation(operation_id,checks)
+                normalized=_normalize_quant(quant)
+                unit.remember(_validate_space(space),_hash(normalized),normalized,checks)
+                unit.quantity_delta(_validate_space(space),_hash(normalized),normalized,_normalize_period(period),_from_scaled(_normalize_resources(resources)[0]))
+                nonnegative_resources=[]
             result = _apply_move(
                 self._connection,
                 scope=self.scope,
@@ -668,6 +722,11 @@ class LedgerTransaction:
         if self._failed:
             raise QuantLedgerError("Transaction is marked for rollback after a failed operation")
         try:
+            if hasattr(self, '_deferred_checks'):
+                import accounting_unit
+                checks=_nonnegative_indices(allow_negative=False,nonnegative_resources=nonnegative_resources)
+                accounting_unit.current().before_operation(operation_id,checks)
+                nonnegative_resources=[]
             cursor = self._connection.cursor()
             cursor.execute(
                 f"SELECT DISTINCT space FROM {MOVEMENT_TABLE} WHERE scope=? AND operation_id=?",
@@ -689,7 +748,9 @@ class LedgerTransaction:
 
 
 def transaction(*, scope: Optional[str] = None) -> LedgerTransaction:
-    return LedgerTransaction(scope=scope)
+    import accounting_unit
+    joined=accounting_unit.join(_resolve_scope(scope))
+    return joined if joined is not None else LedgerTransaction(scope=scope)
 
 
 def move(
@@ -1140,15 +1201,18 @@ def _apply_move(
     )
 
 
+@_save_timed("QuantLedger SQL read")
 def _query(sql: str, params: Sequence[Any]) -> List[Dict[str, Any]]:
     ensure_schema()
-    raw = _open_raw_connection()
+    import accounting_unit
+    active=accounting_unit.query_connection()
+    raw=active or _open_raw_connection()
     try:
-        cur = raw.cursor()
-        cur.execute(sql, tuple(params))
-        return [_row_dict(cur, row) for row in cur.fetchall()]
+        cur=raw.cursor()
+        cur.execute(sql,tuple(params))
+        return [_row_dict(cur,row) for row in cur.fetchall()]
     finally:
-        raw.close()
+        if active is None:raw.close()
 
 
 def _balance_from_dict(row: Mapping[str, Any]) -> BalanceRow:
@@ -1274,6 +1338,20 @@ def select_balances(
     return rows
 
 
+def balance_totals(space, *, selector_quant=None, quant_prefix=None, scope=None):
+    """Aggregate materialized balances by selector; never read movement history."""
+    where=['scope=?','space=?'];params=[_resolve_scope(scope),_validate_space(space)]
+    if selector_quant is not None:
+        value=_normalize_quant(selector_quant,optional=True)
+        where+=['selector_hash=?','selector_quant=?'];params += [_hash(value),value]
+    if quant_prefix is not None:
+        value=_normalize_quant(quant_prefix)
+        where+=['quant>=?','quant<?'];params += [value+'|',value+'}']
+    resources=','.join('SUM(resource'+str(i)+') AS resource'+str(i) for i in range(1,MAX_RESOURCES+1))
+    sql='SELECT scope,space,selector_quant AS quant,selector_quant,'+resources+',0 AS version,MAX(updated_at) AS updated_at FROM '+BALANCE_TABLE+' WHERE '+' AND '.join(where)+' GROUP BY scope,space,selector_quant ORDER BY selector_quant'
+    return [_balance_from_dict(row) for row in _query(sql,params)]
+
+
 def _details_where(details: Optional[Mapping[str, Any]], where: List[str], params: List[Any]) -> None:
     for key, value in dict(details or {}).items():
         key_s = str(key or "").strip()
@@ -1369,6 +1447,43 @@ def _movement_rows(rows):
     return out
 
 
+def _slice_filter(space,scope,quant_value=None,selector=None):
+    where=['scope=?','space=?'];params=[_resolve_scope(scope),_validate_space(space)]
+    if quant_value is not None:
+        value=_normalize_quant(quant_value);where+=['quant_hash=?','quant=?'];params += [_hash(value),value]
+    if selector is not None:
+        value=_normalize_quant(selector,optional=True);where+=['selector_hash=?','selector_quant=?'];params += [_hash(value),value]
+    return where,params
+
+
+def _latest_period(space,scope,quant_value=None,selector=None):
+    where,params=_slice_filter(space,scope,quant_value,selector)
+    rows=_query('SELECT period FROM '+MOVEMENT_TABLE+' WHERE '+' AND '.join(where)+' ORDER BY period DESC LIMIT 1',params)
+    return rows[0]['period'] if rows else None
+
+
+def _ready_statement(space,scope,quant_value,selector,after_quant,limit):
+    from .turnovers import TABLE
+    where,params=_slice_filter(space,scope,quant_value,selector)
+    where.append('movement_count>0')
+    if after_quant not in (None,''):where.append('quant>?');params.append(str(after_quant))
+    sql='SELECT * FROM '+TABLE+' WHERE '+' AND '.join(where)+' ORDER BY quant'
+    if limit is not None:sql+=' LIMIT ?';params.append(max(0,int(limit)))
+    result=[]
+    for row in _query(sql,params):
+        income=tuple(_from_scaled(row['income'+str(i)]) for i in range(1,MAX_RESOURCES+1))
+        expense=tuple(_from_scaled(row['expense'+str(i)]) for i in range(1,MAX_RESOURCES+1))
+        result.append(StatementRow(row['scope'],row['space'],row['quant'],row['selector_quant'],(Decimal(0),)*MAX_RESOURCES,income,expense,tuple(a-b for a,b in zip(income,expense))))
+    return result
+
+
+def balances_as_of(space, *, period_to, selector_quant=None, quant=None, scope=None):
+    latest=_latest_period(space,scope,quant,selector_quant)
+    if latest is None or latest<=_normalize_period_bound(period_to,end=True):
+        return select_balances(space,scope=scope,selector_quant=selector_quant,quants=[quant] if quant is not None else None,positive_resource=0)
+    return [BalanceRow(r.scope,r.space,r.quant,r.selector_quant,r.closing) for r in statement(space,scope=scope,selector_quant=selector_quant,quant=quant,period_to=period_to) if r.closing[0]>0]
+
+
 def statement(
     space: str,
     *,
@@ -1380,6 +1495,10 @@ def statement(
     limit: Optional[int] = None,
     scope: Optional[str] = None,
 ) -> List[StatementRow]:
+    if period_from in (None,''):
+        latest=None if period_to in (None,'') else _latest_period(space,scope,quant,selector_quant)
+        if period_to in (None,'') or latest is None or latest<=_normalize_period_bound(period_to,end=True):
+            return _ready_statement(space,scope,quant,selector_quant,after_quant,limit)
     resolved_scope = _resolve_scope(scope)
     space = _validate_space(space)
     from_value = _normalize_period_bound(period_from, end=False) if period_from not in (None, "") else None
@@ -1577,6 +1696,8 @@ __all__ = [
     "VerifyResult",
     "available",
     "ensure_schema",
+    "balances_as_of",
+    "balance_totals",
     "configure_engine",
     "quant",
     "parse_quant",

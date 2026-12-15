@@ -645,6 +645,12 @@
     box-shadow:0 .12rem .25rem rgba(0,0,0,.12);
   }
 
+  .nl-node-form-side{width:300px;flex:0 0 300px;position:sticky;top:12px;align-self:flex-start;}
+  .nl-projection-layout .nl-node-form-side{width:350px;flex-basis:350px;}
+  @media(max-width:700px){
+    .nl-projection-layout{flex-direction:column;}
+    .nl-projection-layout .nl-node-form-side{width:100%;flex:0 0 auto;position:static;}
+  }
   .nl-projection-settings #webRoot{
     max-height:58vh;
     overflow:auto;
@@ -714,7 +720,7 @@
   <div class="alert alert-danger"><b>Error:</b> {{ error }}</div>
 {% endif %}
 
-<div class="d-flex gap-3">
+<div class="d-flex gap-3{% if is_projection %} nl-projection-layout{% endif %}">
   {#
     IMPORTANT: the main content column is a flex item next to the right-side sticky panel.
     Flex items default to min-width:auto (min-content). When Table(table=true) is shown,
@@ -852,6 +858,10 @@
           <div class="card-body">
             <div id="nlMovementsStatus" class="text-muted small mb-3">{{ _('Open this tab to load movements.') }}</div>
             <div class="mb-4">
+              <h6>{{ _('Save timing') }}</h6>
+              <div id="nlSaveTiming"></div>
+            </div>
+            <div class="mb-4">
               <div class="d-flex align-items-center gap-2 mb-2">
                 <h6 class="mb-0">{{ _('QuantLedger') }}</h6>
                 <span id="nlQuantLedgerCount" class="badge text-bg-light border">0</span>
@@ -919,7 +929,7 @@
   {% if true %}
   {% set projection_timer = 0 %}
   {% if node_data is mapping %}{% set projection_timer = (node_data.get('_projection_timer') or 0)|float %}{% endif %}
-  <div class="nl-node-form-side" style="width:300px; flex:0 0 300px; flex-shrink:0; position:sticky; top:12px; align-self:flex-start;">
+  <div class="nl-node-form-side">
     <div>
       {% if is_projection and layout_html %}
         <div class="card mb-3 nl-projection-settings">
@@ -1499,6 +1509,17 @@ function nlMovementKV(label, value, pre=false){
   return `<div class="row g-1 mb-1"><div class="col-md-3 text-muted small">${escapeHtml(label)}</div><div class="col-md-9 ${pre ? 'font-monospace small' : ''}" style="white-space:${pre ? 'pre-wrap' : 'normal'}; overflow-wrap:anywhere;">${escapeHtml(text)}</div></div>`;
 }
 
+function nlRenderSaveTiming(timing){
+  const el = document.getElementById('nlSaveTiming');
+  if (!el) return;
+  if (!timing) { el.textContent = {{ _('No save timing recorded yet. Save this node to collect timings.')|tojson }}; return; }
+  const rows = [...(timing.spans || [])].sort((a,b) => a.path.join(' / ').localeCompare(b.path.join(' / ')));
+  el.innerHTML = `<div class="mb-2">${escapeHtml(new Date(timing.at).toLocaleString())} · <strong>${Number(timing.total_ms).toFixed(1)} ms</strong> · ${timing.ok ? {{ _('Success')|tojson }} : {{ _('Failed')|tojson }}}</div>` +
+    `<div class="text-muted small mb-2">{{ _('Nested times are included in their parent. Self time excludes measured child calls.') }}</div>` +
+    `<div class="table-responsive"><table class="table table-sm"><thead><tr><th>{{ _('Stage') }}</th><th>{{ _('Calls') }}</th><th>ms</th><th>{{ _('Self, ms') }}</th></tr></thead><tbody>` +
+    rows.map(r => `<tr><td>${escapeHtml(r.path.join(' / '))}</td><td>${Number(r.calls)}</td><td>${Number(r.ms).toFixed(1)}</td><td>${Number(r.self_ms).toFixed(1)}</td></tr>`).join('') + '</tbody></table></div>';
+}
+
 function nlRenderQuantMovements(section){
   const host = document.getElementById('nlQuantLedgerMovements');
   const count = document.getElementById('nlQuantLedgerCount');
@@ -1617,6 +1638,7 @@ async function nlLoadMovements(force=true){
     if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
     if (data.job) data = await nlResolveBackgroundEventResponse(data);
     if (!data || data.ok !== true) throw new Error((data && data.error) || NL_MOVEMENTS_I18N.loadError);
+    nlRenderSaveTiming(data.save_timing);
     nlRenderQuantMovements(data.quant_ledger || {});
     nlRenderCostGraph(data.cost_graph);
     nlRenderTransactionMovements(data.transactions || {});
@@ -2479,11 +2501,13 @@ function nlRefreshBoundInputs(opts){
       if (el.tagName === 'SELECT') {
         const sv = (v == null) ? '' : String(v);
         if (el.value !== sv) el.value = sv;
+        if (el.closest('.nl-toggle-group')) nlSyncToggle(el);
       } else if (el.type === 'checkbox') {
         const b = !!v;
         if (!!el.checked !== b) el.checked = b;
       } else {
-        const sv = (v == null) ? '' : String(v);
+        let sv = (v == null) ? '' : String(v);
+        if (el.matches('.nl-period-date') && /^\d{4}-\d{2}-\d{2}/.test(sv)) sv = sv.slice(0, 10);
         if (el.value !== sv) el.value = sv;
       }
     } catch(_) {}
@@ -4531,6 +4555,27 @@ function bindClicks() {
 }
 bindClicks();
 
+// Keep the segmented control backed by a select so it follows Spinner's
+// existing binding, events and _view/_data semantics.
+function nlSyncToggle(select){
+  const group = select && select.closest('.nl-toggle-group');
+  if (!group) return;
+  group.querySelectorAll('[data-nl-toggle-value]').forEach(button => {
+    button.setAttribute('aria-pressed', String(button.dataset.nlToggleValue === select.value));
+  });
+}
+function nlPeriodDates(preset){
+  const today = new Date(), from = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  const to = new Date(from);
+  if (preset === 'all') return ['', ''];
+  if (preset === 'week') { from.setDate(from.getDate() - (from.getDay() + 6) % 7); to.setTime(from.getTime()); to.setDate(to.getDate()+6); }
+  else if (preset === 'month') { from.setDate(1); to.setFullYear(from.getFullYear(), from.getMonth()+1, 0); }
+  else if (preset === 'quarter') { from.setMonth(Math.floor(from.getMonth()/3)*3, 1); to.setFullYear(from.getFullYear(), from.getMonth()+3, 0); }
+  else if (preset === 'year') { from.setMonth(0, 1); to.setFullYear(from.getFullYear(), 11, 31); }
+  const iso = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  return [iso(from), iso(to)];
+}
+
 function bindInputs(){
   const root = document.getElementById("webRoot");
   if(!root) return;
@@ -4538,6 +4583,39 @@ function bindInputs(){
   // Delegated input/change handling (works inside any container and after re-render)
   if (root.__nlInputsBound) return;
   root.__nlInputsBound = true;
+  root.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-nl-toggle-value]');
+    if (!button || !root.contains(button) || IS_READ_ONLY) return;
+    const select = button.closest('.nl-toggle-group').querySelector('select[data-path]');
+    if (!select || select.disabled || select.value === button.dataset.nlToggleValue) return;
+    select.value = button.dataset.nlToggleValue;
+    nlSyncToggle(select);
+    select.dispatchEvent(new Event('change', {bubbles:true}));
+  });
+  root.addEventListener('change', async (event) => {
+    const select = event.target;
+    if (select.matches('.nl-toggle-group select[data-path]')) nlSyncToggle(select);
+    if (!select.matches('.nl-period-preset') || IS_READ_ONLY || !select.value) return;
+    const inputs = select.closest('.nl-period').querySelectorAll('input[data-nl-date]');
+    if (inputs.length !== 2 || inputs[0].disabled || inputs[1].disabled) return;
+    const values = nlPeriodDates(select.value);
+    select.value = '';
+    const row = select.closest('[data-nl-inline-node-row="1"]');
+    if (row) {
+      const data = inlineNodeRowData(row);
+      inputs.forEach((input, i) => { input.value = values[i]; setByPath(data, input.dataset.path, values[i]); });
+      row.dataset.nlInlineNodeData = JSON.stringify(data);
+      await saveInlineNodeRow(row);
+      return;
+    }
+    // Update both fields before emitting events, so each handler sees a complete period.
+    const changed = [];
+    inputs.forEach((input, i) => {
+      if (input.value !== values[i]) { input.value = values[i]; const payload = updateLocalDataFromElement(input); if (payload) changed.push(payload); }
+    });
+    const both = changed.flatMap(p => [{path:p.path,value:p.value}, ...(p.extra || [])]);
+    for (const payload of changed) { payload.extra = both; await fireOnInputWeb(payload); }
+  });
 
   const handle = (el, kind) => {
     if (!el) return;
