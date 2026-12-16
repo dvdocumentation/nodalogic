@@ -7093,7 +7093,16 @@ function ensureNodePickModal(){
       </div>
       <div class="modal-body">
         <input id="nlNodePickSearch" class="form-control" type="text" placeholder="Search..."/>
+        <select id="nlNodePickOrder" class="form-select form-select-sm mt-2" aria-label="{{ _('Creation order') }}">
+          <option value="desc">{{ _('Newest first') }}</option>
+          <option value="asc">{{ _('Oldest first') }}</option>
+        </select>
         <div id="nlNodePickList" class="mt-3 d-flex flex-column gap-2"></div>
+        <div class="mt-3" id="nlNodePickPager" hidden>
+          <button type="button" class="btn btn-outline-primary btn-sm" id="nlNodePickPrev">{{ _("Previous") }}</button>
+          <span id="nlNodePickPage" class="small"></span>
+          <button type="button" class="btn btn-outline-primary btn-sm" id="nlNodePickNext">{{ _("Next") }}</button>
+        </div>
       </div>
     </div>
   </div>
@@ -7102,7 +7111,7 @@ function ensureNodePickModal(){
   return document.getElementById("nlNodePickModal");
 }
 
-async function fetchNodesForPicker(kind, dsRaw, q, groupsOnly){
+async function fetchNodesForPicker(kind, dsRaw, q, groupsOnly, cursor=null, order='desc'){
   q = String(q || "").trim();
 
   
@@ -7128,18 +7137,21 @@ async function fetchNodesForPicker(kind, dsRaw, q, groupsOnly){
         out.push({ uid, _view: view, data: r });
       }
     }
-    return out;
+    return {items:out, has_more:false, next_cursor:null};
   }
 
   
   if (kind === "class") {
     const className = String(dsRaw || "").trim();
-    if (!className) return [];
+    if (!className) return {items:[], has_more:false, next_cursor:null};
     const url = new URL(API_CLASS_NODES, window.location.origin);
     url.searchParams.set("repo_id", String(REPO_ID));
     url.searchParams.set("class_name", className);
     url.searchParams.set("q", q);
     url.searchParams.set("limit", "80");
+    url.searchParams.set("paging", "1");
+    url.searchParams.set("order", order);
+    if (cursor) url.searchParams.set("cursor", cursor);
     url.searchParams.set("hierarchy_mode", groupsOnly ? "groups" : "leaves");
     if (String(dsRaw || "").trim() === CLASS_NAME) url.searchParams.set("exclude_id", String(NODE_ID || ""));
 
@@ -7150,17 +7162,17 @@ async function fetchNodesForPicker(kind, dsRaw, q, groupsOnly){
       const txt = (j && (j.error || (j.message && j.message.text))) ? (j.error || j.message.text) : "API error";
       if (window.message) window.message(txt, "error");
     } catch(_){}
-    return [];
+    return {items:[], has_more:false, next_cursor:null};
   }
-    return (j.items || []).map(it => ({
+    return {has_more:!!j.has_more, next_cursor:j.next_cursor || null, order_supported:!!j.order_supported, items:(j.items || []).map(it => ({
       uid: String(it.uid || ""),
       _view: String(it._view || it.uid || ""),
       cover_html: String(it.cover_html || ""),
       data: it.data || null
-    }));
+    }))};
   }
 
-  return [];
+  return {items:[], has_more:false, next_cursor:null};
 }
 
 async function openNodePickDialog(fieldId, kind, dsRaw, groupsOnly, inlineRow){
@@ -7231,21 +7243,45 @@ async function openNodePickDialog(fieldId, kind, dsRaw, groupsOnly, inlineRow){
     });
   };
 
-  // initial load
-  let curItems = await fetchNodesForPicker(kind, dsRaw, "", groupsOnly);
-  render(curItems);
-
-  // search
+  const pager = document.getElementById("nlNodePickPager");
+  const prev = document.getElementById("nlNodePickPrev");
+  const next = document.getElementById("nlNodePickNext");
+  const pageLabel = document.getElementById("nlNodePickPage");
+  const orderEl = document.getElementById("nlNodePickOrder");
+  orderEl.hidden = kind !== 'class';
+  orderEl.value = 'desc';
+  orderEl.disabled = false;
+  let cursors = [null], pageNumber = 0, requestSerial = 0, timer = null;
   searchEl.value = "";
-  let timer = null;
+  async function loadPage() {
+    const serial = ++requestSerial;
+    prev.disabled = next.disabled = true;
+    try {
+      const page = await fetchNodesForPicker(kind, dsRaw, searchEl.value, groupsOnly, cursors[pageNumber], orderEl.value);
+      if (serial !== requestSerial) return;
+      render(page.items);
+      orderEl.hidden = kind !== 'class' || (!page.order_supported && !searchEl.value.trim());
+      orderEl.disabled = !!searchEl.value.trim() || !page.order_supported;
+      cursors.length = pageNumber + 1;
+      if (page.has_more && page.next_cursor) cursors.push(page.next_cursor);
+      pager.hidden = pageNumber === 0 && !page.has_more;
+      prev.disabled = pageNumber === 0;
+      next.disabled = !page.has_more || !page.next_cursor;
+      pageLabel.textContent = String(pageNumber + 1);
+    } catch (e) {
+      if (serial === requestSerial && window.message) window.message(String(e.message || e), "error");
+    }
+  }
+  prev.onclick = () => { if (pageNumber > 0) { pageNumber--; loadPage(); } };
+  next.onclick = () => { if (cursors[pageNumber + 1]) { pageNumber++; loadPage(); } };
+  orderEl.onchange = () => { cursors = [null]; pageNumber = 0; loadPage(); };
   searchEl.oninput = () => {
+    orderEl.disabled = !!searchEl.value.trim();
+    ++requestSerial;
     if (timer) clearTimeout(timer);
-    timer = setTimeout(async () => {
-      const q = searchEl.value || "";
-      curItems = await fetchNodesForPicker(kind, dsRaw, q, groupsOnly);
-      render(curItems);
-    }, 200);
+    timer = setTimeout(() => { cursors = [null]; pageNumber = 0; loadPage(); }, 200);
   };
+  await loadPage();
 }
 
 async function fetchDatasetItems(dsName, q){

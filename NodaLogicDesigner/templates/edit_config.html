@@ -1457,6 +1457,10 @@
                         <small class="text-muted">{{ _('If set, the Android section shows this node form instead of the standard node list.') }}</small>
                     </div>
                     <div class="mb-3">
+                        <label for="sectionWebListView" class="form-label">{{ _("Default web list view") }}</label>
+                        <select id="sectionWebListView" name="web_list_view" class="form-select"><option value="grid">{{ _("Grid") }}</option><option value="table">{{ _("Table") }}</option></select>
+                    </div>
+                    <div class="mb-3">
                         <label for="sectionWebFormNode" class="form-label">{{ _('Web section form node') }}</label>
                         <input type="text" class="form-control" id="sectionWebFormNode" name="web_form_node" placeholder="Config$Class$node-id">
                         <small class="text-muted">{{ _('If set, the web section shows this node form instead of the standard node list.') }}</small>
@@ -1840,6 +1844,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 document.getElementById('sectionAllowClientExtensions').checked = data.allow_client_extensions !== false;
                 document.getElementById('sectionMobileFormNode').value = data.mobile_form_node || '';
                 document.getElementById('sectionWebFormNode').value = data.web_form_node || '';
+                document.getElementById('sectionWebListView').value = data.web_list_view === 'table' ? 'table' : 'grid';
                 
                 sectionForm.action = "{{ url_for('update_section', section_id='') }}" + sectionId;
                 sectionModal.show();

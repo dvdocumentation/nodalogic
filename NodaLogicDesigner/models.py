@@ -652,6 +652,7 @@ class ConfigSection(db.Model):
     hierarchy_enabled = db.Column(db.Boolean, default=False)
     mobile_form_node = db.Column(db.String(300), default="")
     web_form_node = db.Column(db.String(300), default="")
+    web_list_view = db.Column(db.String(10), default="grid", server_default="grid")
     config_id = db.Column(db.Integer, db.ForeignKey('configuration.id'))
 
 class ConfigClass(db.Model):

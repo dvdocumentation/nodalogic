@@ -2665,6 +2665,8 @@ def _ensure_sqlite_schema():
             _add_col("config_section", "mobile_form_node VARCHAR(300) DEFAULT ''", "mobile_form_node")
         if "web_form_node" not in scols:
             _add_col("config_section", "web_form_node VARCHAR(300) DEFAULT ''", "web_form_node")
+        if "web_list_view" not in scols:
+            _add_col("config_section", "web_list_view VARCHAR(10) DEFAULT 'grid'", "web_list_view")
 
     # ------------------------------------------------------------
     # dataset migrations
@@ -4382,6 +4384,7 @@ def get_config(uid):
                 'hide_web_client': bool(getattr(d, 'hide_web_client', False)),
                 'allow_client_extensions': getattr(d, 'allow_client_extensions', True) is not False,
                 'mobile_form_node': getattr(d, 'mobile_form_node', '') or '',
+                'web_list_view': getattr(d, 'web_list_view', 'grid') or 'grid',
                 'web_form_node': getattr(d, 'web_form_node', '') or ''
             } for d in config.sections
         ],

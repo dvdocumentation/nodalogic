@@ -25,6 +25,7 @@ import random
 import pickle
 import ordered_node_index as _ordered_index
 from functools import lru_cache
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 try:
@@ -1697,6 +1698,8 @@ class Node:
     _defined_index_storages = {}
     _defined_index_locks = {}
     _semantic_index_locks = {}
+    _semantic_result_cache = OrderedDict()
+    _semantic_result_cache_lock = threading.RLock()
     _semantic_model_cache = {}
     # Model loading used to be guarded by one global lock.  A background
     # warm-up/download of any stale or unavailable model then blocked searches
@@ -1739,6 +1742,8 @@ class Node:
         Node._defined_index_locks = {}
         Node._global_index_locks = {}
         Node._semantic_index_locks = {}
+        Node._semantic_result_cache = OrderedDict()
+        Node._semantic_result_cache_lock = threading.RLock()
         Node._semantic_model_locks = {}
         Node._semantic_model_locks_guard = threading.RLock()
         Node._async_index_executor = None
@@ -2998,6 +3003,8 @@ class Node:
             conn.execute("BEGIN IMMEDIATE")
             table = cls._atomic_sqlite_table(conn)
             qtable = '"' + table.replace('"', '""') + '"'
+            import text_paging_index
+            text_paging_index.invalidate(conn)
             conn.execute(f"DELETE FROM {qtable}")
             if buckets:
                 rows = [
@@ -3202,6 +3209,7 @@ class Node:
                 semantic.append(name)
             else:
                 definitions.append(idx)
+        cls._invalidate_numeric_sort_indexes(cfg_uid, [str(idx.get("name") or "") for idx in definitions])
         result = {
             "ok": True,
             "class": cls.__name__,
@@ -3443,7 +3451,9 @@ class Node:
                 records[node_id] = record
                 node._data_cache = dict(audited)
                 after_nodes.append((node, saved_state, user_data))
+            cls._invalidate_numeric_sort_indexes(cfg_uid)
             cls._bulk_write_records(cfg_uid, records)
+            cls._invalidate_numeric_sort_indexes(cfg_uid)
             written += len(records)
             if run_handlers:
                 for node, saved_state, user_data in after_nodes:
@@ -3512,6 +3522,7 @@ class Node:
         if not ids:
             return {"ok": True, "count": 0}
         cls._bulk_ensure_storage(cfg_uid)
+        cls._invalidate_numeric_sort_indexes(cfg_uid)
         conn = sqlite3.connect(cls._bulk_storage_path(cfg_uid), timeout=120.0, isolation_level=None)
         deleted = 0
         try:
@@ -3533,6 +3544,7 @@ class Node:
             raise
         finally:
             conn.close()
+        cls._invalidate_numeric_sort_indexes(cfg_uid)
         for node_id in ids:
             cls._instance_locks.pop(node_id, None)
             creation_path = cls._ordered_index_path(cfg_uid)
@@ -5294,7 +5306,7 @@ class Node:
                 conn.close()
 
     @classmethod
-    def _semantic_find_ids(cls, index_name: str, value, config_uid=None) -> list[str]:
+    def _semantic_find_ids(cls, index_name: str, value, config_uid=None, *, page_limit=None) -> list[str]:
         """Search a semantic index using only configured model and score weights.
 
         Pure mode (semantic_weight=1, token_weight=0):
@@ -5311,11 +5323,43 @@ class Node:
         model_name = cls._semantic_index_model(idx_def)
         threshold = cls._semantic_index_threshold(idx_def)
         limit = cls._semantic_index_limit(idx_def)
+        # Interactive paging may request more than the historical default, but
+        # an explicitly configured top-k remains authoritative.
+        if page_limit is not None and not any(k in (idx_def or {}) for k in ("limit", "candidate_limit", "max_candidates")):
+            limit = max(limit, min(1000, max(1, int(page_limit))))
         semantic_weight = cls._semantic_index_embedding_weight(idx_def)
         token_weight = cls._semantic_index_token_weight(idx_def)
         query = "" if value is None else str(value).strip()
         if not query:
             return []
+
+        def index_stamp():
+            path = cls._semantic_index_db_path(index_name, cfg_uid)
+            if not os.path.isfile(path):
+                return None
+            stamp = []
+            for filename in (path, path + "-wal"):
+                try:
+                    stat = os.stat(filename)
+                    stamp.append((stat.st_size, stat.st_mtime_ns))
+                except OSError:
+                    stamp.append(None)
+            return tuple(stamp)
+
+        stamp = index_stamp() if page_limit is not None else None
+        cache_key = None
+        if stamp is not None:
+            definition = json.dumps(idx_def or {}, sort_keys=True, default=str, ensure_ascii=False)
+            cache_key = (os.path.abspath(cls._semantic_index_db_path(index_name, cfg_uid)), cls.__name__, cfg_uid,
+                         index_name, query, definition, limit, threshold, semantic_weight, token_weight,
+                         cls._semantic_index_scan_all_limit(idx_def), cls._semantic_index_exact_scan_max_items(idx_def), stamp)
+            with Node._semantic_result_cache_lock:
+                cached = Node._semantic_result_cache.get(cache_key)
+                if cached and time.monotonic() - cached[0] < 15:
+                    Node._semantic_result_cache.move_to_end(cache_key)
+                    return list(cached[1])
+                if cached:
+                    Node._semantic_result_cache.pop(cache_key, None)
 
         try:
             query_vec = cls._semantic_embed(query, model_name, role="query")
@@ -5327,113 +5371,88 @@ class Node:
 
         conn = cls._semantic_index_conn(index_name, cfg_uid)
         try:
-            candidates = {}
-
-            def add_rows(rows):
-                for row in rows or []:
-                    try:
-                        node_id, blob, text_value = row
-                    except Exception:
-                        continue
-                    sid = str(node_id)
-                    if sid not in candidates:
-                        candidates[sid] = (blob, text_value or "")
-
-            # Exact cosine scan is the default for small/medium catalogs.  This
-            # is not a lexical heuristic: every stored model vector is compared
-            # with the single model vector of the original query.
+            import heapq
             scan_limit = cls._semantic_index_scan_all_limit(idx_def)
             if scan_limit <= 0:
                 exact_scan_max = cls._semantic_index_exact_scan_max_items(idx_def)
                 if exact_scan_max > 0:
                     try:
-                        row = conn.execute(
-                            "SELECT COUNT(*) FROM items WHERE model=?",
-                            (model_name,),
-                        ).fetchone()
-                        item_count = int((row or [0])[0] or 0)
+                        count_row = conn.execute("SELECT COUNT(*) FROM items WHERE model=?", (model_name,)).fetchone()
+                        item_count = int((count_row or [0])[0] or 0)
                     except Exception:
                         item_count = 0
                     if 0 < item_count <= exact_scan_max:
                         scan_limit = item_count
 
             if scan_limit > 0:
-                try:
-                    rows = conn.execute(
-                        "SELECT node_id, embedding, text_value FROM items "
-                        "WHERE model=? ORDER BY node_id LIMIT ?",
-                        (model_name, int(scan_limit)),
-                    ).fetchall()
-                except Exception:
-                    rows = []
-                add_rows(rows)
+                rows = conn.execute(
+                    "SELECT node_id, embedding, text_value FROM items WHERE model=? ORDER BY node_id LIMIT ?",
+                    (model_name, int(scan_limit)))
             else:
-                # Large indexes may use LSH only to choose model-vector
-                # candidates.  Ranking and filtering remain pure cosine/token
-                # scoring with no lexical additions.
+                # Deduplicate LSH candidates in SQLite rather than retaining
+                # every embedding and text in a Python dictionary.
                 try:
                     buckets = cls._semantic_lsh_buckets(query_vec, model_name, index_name)
                 except Exception:
                     buckets = []
+                conn.execute("PRAGMA temp_store=FILE")
+                conn.execute("CREATE TEMP TABLE IF NOT EXISTS noda_semantic_candidates (node_id TEXT PRIMARY KEY) WITHOUT ROWID")
+                conn.execute("DELETE FROM noda_semantic_candidates")
                 for band, bucket in buckets:
-                    try:
-                        rows = conn.execute(
-                            "SELECT i.node_id, i.embedding, i.text_value FROM bands b "
-                            "JOIN items i ON i.node_id=b.node_id "
-                            "WHERE b.band=? AND b.bucket=? AND i.model=?",
-                            (int(band), str(bucket), model_name),
-                        ).fetchall()
-                    except Exception:
-                        rows = []
-                    add_rows(rows)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO noda_semantic_candidates(node_id) "
+                        "SELECT i.node_id FROM bands b JOIN items i ON i.node_id=b.node_id "
+                        "WHERE b.band=? AND b.bucket=? AND i.model=?",
+                        (int(band), str(bucket), model_name))
+                rows = conn.execute(
+                    "SELECT i.node_id,i.embedding,i.text_value FROM noda_semantic_candidates c "
+                    "JOIN items i ON i.node_id=c.node_id WHERE i.model=? ORDER BY i.node_id", (model_name,))
 
             scored = []
-            debug_rows = []
-            debug_enabled = str(os.environ.get("NODE_SEMANTIC_DEBUG") or "").strip().lower() in {
-                "1", "true", "yes", "on"
-            }
-
-            for node_id, payload in candidates.items():
-                try:
-                    blob, text_value = payload
-                except Exception:
-                    blob, text_value = payload, ""
+            debug_enabled = str(os.environ.get("NODE_SEMANTIC_DEBUG") or "").strip().lower() in {"1", "true", "yes", "on"}
+            debug_best = []
+            candidate_count = 0
+            for ordinal, row in enumerate(rows):
+                node_id, blob, text_value = row
+                candidate_count += 1
                 stored_vec = cls._semantic_blob_to_vec(blob)
                 embedding_score = cls._semantic_dot(query_vec, stored_vec)
-                token_score = (
-                    cls._semantic_token_score(query, text_value)
-                    if token_weight > 0.0
-                    else 0.0
-                )
+                token_score = cls._semantic_token_score(query, text_value or "") if token_weight > 0.0 else 0.0
                 score = cls._semantic_mix_score(embedding_score, token_score, idx_def)
                 accepted = score >= threshold
+                # Input is ordered by node ID, making equal scores stable across
+                # requests. Only the requested best results remain in memory.
+                key = (score, embedding_score, token_score, -ordinal)
                 if accepted:
-                    scored.append((score, embedding_score, token_score, node_id))
+                    entry = (key, str(node_id))
+                    if len(scored) < limit:
+                        heapq.heappush(scored, entry)
+                    elif key > scored[0][0]:
+                        heapq.heapreplace(scored, entry)
                 if debug_enabled:
-                    debug_rows.append(
-                        (score, embedding_score, token_score, str(text_value), str(node_id), accepted)
-                    )
-
-            scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
-            if debug_rows:
-                debug_rows.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                print(
-                    "SEMANTIC DEBUG",
-                    {
-                        "index": index_name,
-                        "query": query,
-                        "model_input": cls._semantic_prepare_model_text(query, model_name, "query"),
-                        "model": model_name,
-                        "threshold": threshold,
-                        "semantic_weight": semantic_weight,
-                        "token_weight": token_weight,
-                        "candidate_count": len(candidates),
-                        "top": debug_rows[:20],
-                    },
-                )
-            return [node_id for _score, _emb, _tok, node_id in scored[:limit]]
+                    entry = (key, (score, embedding_score, token_score, str(text_value or ""), str(node_id), accepted))
+                    if len(debug_best) < 20:
+                        heapq.heappush(debug_best, entry)
+                    elif key > debug_best[0][0]:
+                        heapq.heapreplace(debug_best, entry)
+            if debug_enabled and debug_best:
+                print("SEMANTIC DEBUG", {"index": index_name, "query": query,
+                    "model_input": cls._semantic_prepare_model_text(query, model_name, "query"),
+                    "model": model_name, "threshold": threshold, "semantic_weight": semantic_weight,
+                    "token_weight": token_weight, "candidate_count": candidate_count,
+                    "top": [entry[1] for entry in sorted(debug_best, reverse=True)]})
+            result = [entry[1] for entry in sorted(scored, reverse=True)]
         finally:
             conn.close()
+        # Compare after closing the read connection: on SQLite/WAL, opening a
+        # reader can transiently create and then remove a -wal file.
+        if cache_key is not None and index_stamp() == stamp:
+            with Node._semantic_result_cache_lock:
+                Node._semantic_result_cache[cache_key] = (time.monotonic(), tuple(result))
+                Node._semantic_result_cache.move_to_end(cache_key)
+                while len(Node._semantic_result_cache) > 64:
+                    Node._semantic_result_cache.popitem(last=False)
+        return result
 
     @classmethod
     def rebuild_defined_indexes(cls, config_uid=None, index_names=None) -> dict:
@@ -5732,9 +5751,28 @@ class Node:
     @classmethod
     def _hash_index_effective_bucket(cls, index_name, config_uid, store, value, limit=None):
         if cls._hash_index_v2_exists(index_name, config_uid):
-            base = cls._hash_index_v2_bucket(
-                index_name, config_uid, value, limit=limit
-            )
+            # Apply additions/deletions before LIMIT. Limiting the base bucket
+            # first can drop valid later entries when early entries were deleted.
+            delta_path = cls._defined_index_delta_path(index_name, config_uid)
+            if not os.path.isfile(delta_path):
+                return cls._hash_index_v2_bucket(index_name, config_uid, value, limit=limit)
+            conn = sqlite3.connect(cls._text_search_db_path(index_name, config_uid), timeout=30.0)
+            try:
+                conn.execute("ATTACH DATABASE ? AS delta_db", (delta_path,))
+                table = cls._hash_index_table_name()
+                sql = (f'SELECT node_id FROM "{table}" AS b WHERE b.value=? AND NOT EXISTS '
+                       '(SELECT 1 FROM delta_db.index_delta AS d WHERE d.value=b.value AND d.node_id=b.node_id AND d.present=0) '
+                       'UNION SELECT node_id FROM delta_db.index_delta WHERE value=? AND present=1 ORDER BY node_id')
+                params = [str(value), str(value)]
+                if limit is not None:
+                    sql += " LIMIT ?"
+                    params.append(max(0, int(limit)))
+                return [str(row[0]) for row in conn.execute(sql, params)]
+            except sqlite3.OperationalError:
+                # Preserve compatibility with a legacy/empty delta sidecar.
+                base = cls._hash_index_v2_bucket(index_name, config_uid, value, limit=None)
+            finally:
+                conn.close()
         else:
             try:
                 base = [str(x) for x in (store.get(str(value), []) or [])]
@@ -5847,6 +5885,19 @@ class Node:
         cfg_uid = str(config_uid or current_config_uid_from_handlers() or "").strip()
         storage_key = f"{cls.__name__}_{cfg_uid}__idx__{name}" if cfg_uid else f"{cls.__name__}__idx__{name}"
         index_lock = cls._defined_index_locks.setdefault(storage_key, threading.RLock())
+        if idx_kind in {'text_index', 'text_index_full', 'trigram_index'}:
+            try:
+                import text_paging_index
+                with index_lock:
+                    text_paging_index.update(cls, config_uid, name, idx, node_id, removed, added)
+                if idx_kind in {'text_index', 'text_index_full'} and (removed or added):
+                    cls._sync_text_search_sidecar(name, config_uid, removed, added)
+                return bool(removed or added)
+            except Exception as exc:
+                if strict:
+                    raise RuntimeError(f'{name}: index update failed: {exc}') from exc
+                print('text index update error', name, config_uid, node_id, exc)
+                return False
         with index_lock:
             for val in removed:
                 try:
@@ -5916,6 +5967,14 @@ class Node:
             if not name:
                 continue
             keys_spec = idx.get("keys") or idx.get("field") or idx.get("key") or idx.get("fields") or ""
+            if cls._defined_index_kind(idx) == "hash_index":
+                field = str(keys_spec or "").strip()
+                path = cls._numeric_sort_path(config_uid, name)
+                if field and "|" not in field and "." not in field and os.path.isfile(path):
+                    old_number = _ordered_index.numeric_key((old_state or {}).get(field))
+                    new_number = _ordered_index.numeric_key((new_state or {}).get(field))
+                    if old_number != new_number:
+                        _ordered_index.update_numeric(path, field, node_id, (new_state or {}).get(field))
             old_vals = cls._extract_index_values(old_state or {}, keys_spec)
             new_vals = cls._extract_index_values(new_state or {}, keys_spec)
             if cls._defined_index_kind(idx) == "date_index":
@@ -6235,50 +6294,54 @@ class Node:
             needles = []
             seen_needles = set()
             for one in seq:
-                s = _trigram_normalize(one)
-                if not s or s in seen_needles:
-                    continue
-                seen_needles.add(s)
-                needles.append(s)
-            if not needles:
+                value = _trigram_normalize(one)
+                if value and value not in seen_needles:
+                    seen_needles.add(value)
+                    needles.append(value)
+            if not needles or result_limit == 0:
                 return []
             try:
                 threshold = float((idx_def or {}).get("threshold", (idx_def or {}).get("min_similarity", (idx_def or {}).get("similarity", 0.28))))
             except Exception:
                 threshold = 0.28
             threshold = max(0.05, min(1.0, threshold))
-            scored = []
+            # Rank keys in a temporary SQLite database, not Python lists of
+            # potentially huge pickled buckets. Read buckets only until the
+            # requested prefix of distinct node IDs is filled.
+            conn = sqlite3.connect("")
             try:
-                store_keys = list(store.keys())
-            except Exception:
-                store_keys = []
-            for store_key in store_keys:
-                skey = str(store_key or "").strip()
-                skey_l = _trigram_normalize(skey)
-                if not skey_l:
-                    continue
-                best = 0.0
-                for n in needles:
-                    score = _trigram_similarity(n, skey_l)
-                    # exact substring is still a very strong fuzzy hit, but not
-                    # the only condition as it was before.
-                    if n in skey_l or skey_l in n:
-                        score = max(score, 0.95)
-                    best = max(best, score)
-                if best < threshold:
-                    continue
+                conn.execute("PRAGMA temp_store=FILE")
+                conn.execute("CREATE TABLE ranked_keys (score REAL NOT NULL, ordinal INTEGER NOT NULL, key TEXT NOT NULL)")
                 try:
-                    res = store.get(store_key, []) or []
+                    keys = store.keys()
+                    for ordinal, store_key in enumerate(keys):
+                        skey = str(store_key or "").strip()
+                        normalized = _trigram_normalize(skey)
+                        if not normalized:
+                            continue
+                        best = 0.0
+                        for needle in needles:
+                            score = _trigram_similarity(needle, normalized)
+                            if needle in normalized or normalized in needle:
+                                score = max(score, 0.95)
+                            best = max(best, score)
+                        if best >= threshold:
+                            conn.execute("INSERT INTO ranked_keys VALUES (?,?,?)", (best, ordinal, str(store_key)))
                 except Exception:
-                    res = []
-                if res:
-                    scored.append((best, store_key, res))
-            scored.sort(key=lambda x: x[0], reverse=True)
-            out = []
-            seen = set()
-            for _score, _store_key, res in scored:
-                _append_bucket(out, seen, res)
-            return out
+                    pass
+                conn.execute("CREATE INDEX ranked_keys_order ON ranked_keys(score DESC, ordinal ASC)")
+                out, seen = [], set()
+                for (store_key,) in conn.execute("SELECT key FROM ranked_keys ORDER BY score DESC, ordinal ASC"):
+                    try:
+                        bucket = store.get(store_key, []) or []
+                    except Exception:
+                        bucket = []
+                    _append_bucket(out, seen, bucket)
+                    if result_limit is not None and len(out) >= result_limit:
+                        break
+                return out
+            finally:
+                conn.close()
 
         seq = values if isinstance(values, (list, tuple, set)) else [values]
         if idx_kind == "text_index":
@@ -6853,9 +6916,20 @@ class Node:
             return result
 
     @classmethod
-    def find_by_index(cls, index_name: str, value, config_uid=None):
+    def find_by_index(cls, index_name: str, value, config_uid=None, *, limit=None):
         cfg_uid = str(config_uid or current_config_uid_from_handlers() or "").strip()
-        ids = cls.find_ids_by_index(index_name, value, cfg_uid)
+        max_rows = max(1, int(os.getenv("NODA_GET_ALL_MAX_ROWS", "50000") or 50000))
+        if limit is not None:
+            requested = max(0, int(limit))
+            if requested > max_rows:
+                raise ValueError(f"find_by_index() limit cannot exceed {max_rows}; use a page method")
+            if requested == 0:
+                return {}
+        else:
+            requested = max_rows + 1
+        ids = cls.find_ids_by_index(index_name, value, cfg_uid, limit=requested)
+        if limit is None and len(ids) > max_rows:
+            raise RuntimeError(f"{cls.__name__}.find_by_index() exceeds the safety limit {max_rows}; use page_by_hash_index_data() or page_by_index()")
         out = {}
         for nid in ids:
             try:
@@ -6867,11 +6941,255 @@ class Node:
         return out
 
     @classmethod
+    def page_by_hash_index_data(cls, index_name, value, config_uid=None, *, limit=100, cursor=None):
+        """Page through one exact, literal hash-index value in node ID order.
+
+        Requires the normalized hash index (rebuild indexes for legacy stores).
+        The cursor is tied to class, config, index and value. Unlike
+        find_by_index, this does not hydrate Node objects or collect a bucket.
+        Reference values must use the exact representation stored in the index.
+        """
+        cfg = str(config_uid or current_config_uid_from_handlers() or "").strip()
+        name = str(index_name or "").strip()
+        idx = cls._defined_index_def(name, cfg)
+        if not idx or cls._defined_index_kind(idx) != "hash_index":
+            raise ValueError("Not a declared hash_index: " + name)
+        if not cls._hash_index_v2_exists(name, cfg):
+            raise RuntimeError("Hash index is not built in the current format; rebuild class indexes")
+        literal = str(value).strip() if value is not None else ""
+        if not literal:
+            return {"items": [], "has_more": False, "next_cursor": None}
+        signature = ["hash-page-v1", cls.__name__, cfg, name, literal]
+        last_id = ""
+        if cursor:
+            try:
+                token = json.loads(cursor)
+                if not isinstance(token, list) or len(token) != 6 or token[:5] != signature or not isinstance(token[5], str):
+                    raise ValueError()
+                last_id = token[5]
+            except (TypeError, ValueError):
+                raise ValueError("Invalid cursor for this hash index/value")
+        size = max(1, min(2000, int(limit)))
+        path = cls._text_search_db_path(name, cfg)
+        delta = cls._defined_index_delta_path(name, cfg)
+        conn = sqlite3.connect(path, timeout=30.0)
+        try:
+            table = cls._hash_index_table_name()
+            if os.path.isfile(delta):
+                conn.execute("ATTACH DATABASE ? AS delta_db", (delta,))
+                exists = conn.execute("SELECT 1 FROM delta_db.sqlite_master WHERE type='table' AND name='index_delta'").fetchone()
+            else:
+                exists = None
+            if exists:
+                sql = (f'SELECT node_id FROM "{table}" AS b WHERE b.value=? AND b.node_id>? '
+                       'AND NOT EXISTS (SELECT 1 FROM delta_db.index_delta AS d WHERE d.value=b.value AND d.node_id=b.node_id AND d.present=0) '
+                       'UNION SELECT node_id FROM delta_db.index_delta WHERE value=? AND node_id>? AND present=1 ORDER BY node_id LIMIT ?')
+                params = (literal, last_id, literal, last_id, size + 1)
+            else:
+                sql = f'SELECT node_id FROM "{table}" WHERE value=? AND node_id>? ORDER BY node_id LIMIT ?'
+                params = (literal, last_id, size + 1)
+            ids = [str(row[0]) for row in conn.execute(sql, params)]
+        finally:
+            conn.close()
+        has_more = len(ids) > size
+        ids = ids[:size]
+        next_cursor = json.dumps(signature + [ids[-1]], separators=(",", ":")) if ids and has_more else None
+        return {"items": _ordered_index.read_records(cls._bulk_storage_path(cfg), ids),
+                "has_more": has_more, "next_cursor": next_cursor}
+
+    @classmethod
+    def page_sorted_by_number_data(cls, index_name, *, config_uid=None, limit=100,
+                                   cursor=None, descending=True):
+        """Page every node by an indexed numeric field, including invalid values.
+
+        The derived numeric index is built on first use and updated on writes.
+        Sorting uses decimal values rather than binary floating-point order.
+        """
+        cfg = str(config_uid or current_config_uid_from_handlers() or "").strip()
+        name = str(index_name or "").strip()
+        idx = cls._defined_index_def(name, cfg)
+        if not idx or cls._defined_index_kind(idx) != "hash_index":
+            raise ValueError(f"Not a declared hash_index: {name}")
+        field = str(idx.get("keys") or "").strip()
+        if not field or "|" in field or "." in field:
+            raise ValueError("Numeric sorting requires one direct indexed field")
+        source = cls._bulk_storage_path(cfg)
+        if not os.path.isfile(source):
+            return {"items": [], "has_more": False, "next_cursor": None}
+        page = _ordered_index.select_date_sort(cls._numeric_sort_path(cfg, name), source, field,
+            limit=max(1, min(2000, int(limit))), cursor=cursor, descending=descending, numeric=True)
+        page["items"] = _ordered_index.read_records(source, page.pop("ids"))
+        return page
+
+    @classmethod
+    def page_sorted_by_hash_data(cls, index_name, *, config_uid=None, limit=100,
+                                 cursor=None, descending=True):
+        """Page every node by one scalar hash-index key, including missing keys.
+
+        Ordering is the stored index key's binary text order, with missing
+        keys first ascending and last descending. This is not numeric order.
+        """
+        cfg = str(config_uid or current_config_uid_from_handlers() or "").strip()
+        name = str(index_name or "").strip()
+        idx = cls._defined_index_def(name, cfg)
+        if not idx or cls._defined_index_kind(idx) != "hash_index":
+            raise ValueError(f"Not a declared hash_index: {name}")
+        keys = str(idx.get("keys") or "").strip()
+        if not keys or "|" in keys:
+            raise ValueError("Hash sorting requires a single indexed field")
+        if not cls._hash_index_v2_exists(name, cfg):
+            raise RuntimeError("Hash index is not built in the current format; rebuild class indexes")
+        source = cls._bulk_storage_path(cfg)
+        if not os.path.isfile(source):
+            return {"items": [], "has_more": False, "next_cursor": None}
+        page = _ordered_index.select_hash_sort(cls._text_search_db_path(name, cfg),
+            cls._defined_index_delta_path(name, cfg), source,
+            limit=max(1, min(2000, int(limit))), cursor=cursor, descending=descending)
+        ids = [uid for _, uid in page.pop("entries")]
+        page["items"] = _ordered_index.read_records(source, ids)
+        return page
+
+    @classmethod
+    def page_by_hash_created_data(cls, index_name, value, config_uid=None, *,
+                                  limit=100, cursor=None, descending=True):
+        """Page an exact hash-index match in creation order, with bounded memory.
+
+        The stored index value must match literally. Both the creation and hash
+        indexes are consulted in SQLite; no full list of matching IDs is built.
+        """
+        cfg = str(config_uid or current_config_uid_from_handlers() or "").strip()
+        name = str(index_name or "").strip()
+        idx = cls._defined_index_def(name, cfg)
+        if not idx or cls._defined_index_kind(idx) != "hash_index":
+            raise ValueError("Not a declared hash_index: " + name)
+        if not cls._hash_index_v2_exists(name, cfg):
+            raise RuntimeError("Hash index is not built in the current format; rebuild class indexes")
+        literal = str(value).strip() if value is not None else ""
+        if not literal:
+            return {"items": [], "has_more": False, "next_cursor": None}
+        signature = ["hash-created-v1", cls.__name__, cfg, name, literal, bool(descending)]
+        position = None
+        if cursor:
+            try:
+                token = json.loads(cursor)
+                if (not isinstance(token, list) or len(token) != 8 or token[:6] != signature
+                        or not all(isinstance(x, str) for x in token[6:])):
+                    raise ValueError()
+                position = token[6:]
+            except (TypeError, ValueError):
+                raise ValueError("Invalid cursor for this hash index/value/order")
+        size = max(1, min(2000, int(limit)))
+        source = cls._bulk_storage_path(cfg)
+        if not os.path.exists(source):
+            return {"items": [], "has_more": False, "next_cursor": None}
+        order_path = cls._ordered_index_path(cfg)
+        # Ensures legacy stores have their system index before attaching it.
+        _ordered_index.select(order_path, source, limit=1)
+        conn = sqlite3.connect(order_path, timeout=30.0)
+        try:
+            conn.execute("ATTACH DATABASE ? AS hash_db", (cls._text_search_db_path(name, cfg),))
+            delta = cls._defined_index_delta_path(name, cfg)
+            delta_exists = False
+            if os.path.isfile(delta):
+                conn.execute("ATTACH DATABASE ? AS delta_db", (delta,))
+                delta_exists = bool(conn.execute("SELECT 1 FROM delta_db.sqlite_master WHERE type='table' AND name='index_delta'").fetchone())
+            table = cls._hash_index_table_name()
+            if delta_exists:
+                match = (f'(EXISTS (SELECT 1 FROM hash_db."{table}" b WHERE b.value=? AND b.node_id=o.node_id) '
+                         'AND NOT EXISTS (SELECT 1 FROM delta_db.index_delta d WHERE d.value=? AND d.node_id=o.node_id AND d.present=0) '
+                         'OR EXISTS (SELECT 1 FROM delta_db.index_delta d WHERE d.value=? AND d.node_id=o.node_id AND d.present=1))')
+                params = [literal, literal, literal]
+            else:
+                match = f'EXISTS (SELECT 1 FROM hash_db."{table}" b WHERE b.value=? AND b.node_id=o.node_id)'
+                params = [literal]
+            if position:
+                match += ' AND (o.value,o.node_id) ' + ('<' if descending else '>') + ' (?,?)'
+                params.extend(position)
+            direction = 'DESC' if descending else 'ASC'
+            sql = ('SELECT o.node_id,o.value FROM ordered_entries o WHERE ' + match +
+                   f' ORDER BY o.value {direction},o.node_id {direction} LIMIT ?')
+            params.append(size + 1)
+            rows = conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()
+        has_more = len(rows) > size
+        rows = rows[:size]
+        ids = [str(row[0]) for row in rows]
+        next_cursor = json.dumps(signature + [str(rows[-1][1]), ids[-1]], separators=(",", ":")) if ids and has_more else None
+        return {"items": _ordered_index.read_records(source, ids), "has_more": has_more, "next_cursor": next_cursor}
+
+    @classmethod
+    def page_by_hash_date_data(cls, index_name, value, date_index, *, date_from=None,
+                               date_to=None, config_uid=None, limit=100, cursor=None,
+                               negate=False):
+        """Page literal hash matches and a date range in creation order.
+
+        ``negate=True`` selects nodes without the exact hash value, including
+        missing values. Both declared indexes must already be built. Cursors
+        are bound to every filter argument.
+        """
+        cfg = str(config_uid or current_config_uid_from_handlers() or "").strip()
+        name, date_name = str(index_name or "").strip(), str(date_index or "").strip()
+        idx, date_def = cls._defined_index_def(name, cfg), cls._defined_index_def(date_name, cfg)
+        if not idx or cls._defined_index_kind(idx) != "hash_index":
+            raise ValueError(f"Not a declared hash_index: {name}")
+        if not date_def or cls._defined_index_kind(date_def) != "date_index":
+            raise ValueError(f"Not a declared date_index: {date_name}")
+        if not cls._hash_index_v2_exists(name, cfg):
+            raise RuntimeError("Hash index is not built in the current format; rebuild class indexes")
+        literal = str(value).strip() if value is not None else ""
+        if not literal:
+            raise ValueError("An exact hash value is required")
+        low = _ordered_index.date_key(date_from, required=True)
+        high = _ordered_index.date_key(date_to, required=True)
+        if low and high and low > high:
+            raise ValueError("Period start is after period end")
+        signature = ["hash-date-created-v1", cls.__name__, cfg, name, literal,
+                     date_name, low, high, bool(negate)]
+        inner_cursor = None
+        if cursor:
+            try:
+                token = json.loads(cursor)
+                if (not isinstance(token, list) or len(token) != 10 or token[:9] != signature
+                        or not isinstance(token[9], str)):
+                    raise ValueError()
+                inner_cursor = token[9]
+            except (TypeError, ValueError):
+                raise ValueError("Invalid cursor for this hash/date query")
+        source = cls._bulk_storage_path(cfg)
+        if not os.path.isfile(source):
+            return {"items": [], "has_more": False, "next_cursor": None}
+        page = _ordered_index.select_creation_hash_filter(
+            cls._ordered_index_path(cfg), source, cls._text_search_db_path(name, cfg),
+            cls._defined_index_delta_path(name, cfg), [literal],
+            limit=max(1, min(2000, int(limit))), cursor=inner_cursor, negate=bool(negate),
+            date_filter=(cls._ordered_index_path(cfg, date_name), cls._date_index_field(date_def), low, high))
+        next_cursor = json.dumps(signature + [page["next_cursor"]], separators=(",", ":")) if page["next_cursor"] else None
+        return {"items": _ordered_index.read_records(source, page["ids"]),
+                "has_more": page["has_more"], "next_cursor": next_cursor}
+
+    @classmethod
     def get_by_index(cls, index_name: str, value, config_uid=None):
-        found = cls.find_by_index(index_name, value, config_uid)
-        for _nid, obj in found.items():
-            return obj
-        return None
+        cfg_uid = str(config_uid or current_config_uid_from_handlers() or "").strip()
+        # Usually one indexed ID is enough. Grow only if an index contains
+        # stale IDs, so a first-match lookup never hydrates the whole bucket.
+        requested = 1
+        checked = set()
+        while True:
+            ids = cls.find_ids_by_index(index_name, value, cfg_uid, limit=requested)
+            for nid in ids:
+                if str(nid) in checked:
+                    continue
+                checked.add(str(nid))
+                try:
+                    obj = cls.get(nid, cfg_uid)
+                    if obj:
+                        return obj
+                except Exception:
+                    pass
+            if len(ids) < requested:
+                return None
+            requested *= 2
 
     # --- declared date indexes, sharing the existing index lifecycle ---
     @classmethod
@@ -6887,6 +7205,22 @@ class Node:
         if not field or "|" in field:
             raise ValueError("date_index requires exactly one date field")
         return field
+
+    @classmethod
+    def _numeric_sort_path(cls, config_uid, index_name):
+        cfg = str(config_uid or current_config_uid_from_handlers() or "").strip()
+        base = f"{cls.__name__}_{cfg}" if cfg else cls.__name__
+        return os.path.join(STORAGE_BASE_PATH, f"{base}__numeric_sort__{index_name}.sqlite")
+
+    @classmethod
+    def _invalidate_numeric_sort_indexes(cls, config_uid=None, index_names=None):
+        wanted = set(index_names) if index_names is not None else None
+        for idx in cls._get_defined_indexes(config_uid) or []:
+            if not isinstance(idx, dict):
+                continue
+            name = str(idx.get("name") or "").strip()
+            if name and (wanted is None or name in wanted):
+                _ordered_index.invalidate_numeric(cls._numeric_sort_path(config_uid, name))
 
     @classmethod
     def _update_creation_order(cls, config_uid, node_id, old_state, new_state):
@@ -6924,8 +7258,20 @@ class Node:
     def find_by_date_index(cls, index_name, date_from=None, date_to=None, config_uid=None,
                           *, limit=None, descending=True):
         cfg = config_uid or current_config_uid_from_handlers()
-        return {uid: node for uid in cls.find_ids_by_date_index(index_name, date_from, date_to, cfg,
-            limit=limit, descending=descending) if (node := cls.get(uid, cfg)) is not None}
+        max_rows = max(1, int(os.getenv("NODA_GET_ALL_MAX_ROWS", "50000") or 50000))
+        if limit is not None:
+            requested = max(0, int(limit))
+            if requested > max_rows:
+                raise ValueError(f"find_by_date_index() limit cannot exceed {max_rows}; use page_by_index()")
+            if requested == 0:
+                return {}
+        else:
+            requested = max_rows + 1
+        ids = cls.find_ids_by_date_index(index_name, date_from, date_to, cfg,
+            limit=requested, descending=descending)
+        if limit is None and len(ids) > max_rows:
+            raise RuntimeError(f"{cls.__name__}.find_by_date_index() exceeds the safety limit {max_rows}; use page_by_index()")
+        return {uid: node for uid in ids if (node := cls.get(uid, cfg)) is not None}
 
     @classmethod
     def page_by_index(cls, index_name, *, date_from=None, date_to=None, config_uid=None,
@@ -6938,10 +7284,46 @@ class Node:
                 "has_more": page["has_more"], "next_cursor": page["next_cursor"]}
 
     @classmethod
-    def creation_page_data(cls, config_uid=None, *, limit=100, offset=0, cursor=None):
+    def creation_page_data(cls, config_uid=None, *, limit=100, offset=0, cursor=None, descending=True):
         cfg = str(config_uid or current_config_uid_from_handlers() or "").strip()
         source = cls._bulk_storage_path(cfg)
-        return _ordered_index.creation_page(cls._ordered_index_path(cfg), source, limit=limit, offset=offset, cursor=cursor)
+        return _ordered_index.creation_page(cls._ordered_index_path(cfg), source, limit=limit, offset=offset, cursor=cursor, descending=descending)
+
+    @classmethod
+    def page_by_date_data(cls, index_name, *, date_from=None, date_to=None,
+                          config_uid=None, limit=100, cursor=None, descending=True):
+        """Read an ordered page of storage records using a configured date index.
+
+        ``items`` contains raw records with ``_id`` and ``_data``; no Node
+        instances or handlers are created. Pass ``next_cursor`` to the next call.
+        The cursor is tied to the index, date range and direction.
+        """
+        cfg = str(config_uid or current_config_uid_from_handlers() or "").strip()
+        page = cls._date_index_ids_page(index_name, date_from, date_to, cfg,
+            limit=max(1, min(2000, int(limit))), cursor=cursor, descending=descending)
+        page["items"] = _ordered_index.read_records(cls._bulk_storage_path(cfg), page.pop("ids"))
+        return page
+
+    @classmethod
+    def page_sorted_by_date_data(cls, index_name, *, config_uid=None, limit=100,
+                                 cursor=None, descending=True):
+        """Page every node by indexed date, including missing/invalid dates.
+
+        Missing dates come first ascending and last descending. Equal dates use
+        the internal storage ID as a deterministic tie breaker.
+        """
+        cfg = str(config_uid or current_config_uid_from_handlers() or "").strip()
+        idx = cls._defined_index_def(index_name, cfg)
+        if not idx or cls._defined_index_kind(idx) != "date_index":
+            raise ValueError(f"Not a declared date_index: {index_name}")
+        source = cls._bulk_storage_path(cfg)
+        if not os.path.isfile(source):
+            return {"items": [], "has_more": False, "next_cursor": None}
+        page = _ordered_index.select_date_sort(cls._ordered_index_path(cfg, index_name), source,
+            cls._date_index_field(idx), limit=max(1, min(2000, int(limit))),
+            cursor=cursor, descending=descending)
+        page["items"] = _ordered_index.read_records(source, page.pop("ids"))
+        return page
 
     # --- legacy date index (fast queries by _data._date_key) ---
 
@@ -7082,9 +7464,49 @@ class Node:
             conn.close()
     
     @classmethod
-    def find(cls, condition_func, config_uid=None):
+    def iter_find_data(cls, condition_func, config_uid=None, *, page_size=1000, limit=None):
+        """Stream matching plain data dictionaries with bounded memory.
+
+        The predicate is Python code, so every record may need to be read. Use
+        an appropriate index when a full scan is too expensive. ``limit``
+        bounds matches, not records examined.
+        """
+        remaining = None if limit is None else max(0, int(limit))
+        if remaining == 0:
+            return
+        for data in cls.iter_all_data(config_uid, page_size=page_size):
+            if condition_func(data):
+                yield data
+                if remaining is not None:
+                    remaining -= 1
+                    if remaining == 0:
+                        return
+
+    @classmethod
+    def iter_find(cls, condition_func, config_uid=None, *, page_size=1000, limit=None):
+        """Stream matching Node objects; unlike find(), do not collect them all."""
+        remaining = None if limit is None else max(0, int(limit))
+        if remaining == 0:
+            return
+        for node in cls.iter_all(config_uid, page_size=page_size):
+            if condition_func(node):
+                yield node
+                if remaining is not None:
+                    remaining -= 1
+                    if remaining == 0:
+                        return
+
+    @classmethod
+    def find(cls, condition_func, config_uid=None, *, limit=None, page_size=1000):
+        """Find nodes, retaining the legacy guard unless a result limit is given."""
         if not config_uid:
             config_uid = current_config_uid_from_handlers()
+        if limit is not None:
+            max_rows = max(1, int(os.getenv("NODA_GET_ALL_MAX_ROWS", "50000") or 50000))
+            if int(limit) > max_rows:
+                raise ValueError(f"find() limit cannot exceed {max_rows}; use iter_find()")
+            return {node._id: node for node in cls.iter_find(
+                condition_func, config_uid, page_size=page_size, limit=limit)}
         results = {}
         for node_id, node in cls.get_all(config_uid).items():
             if condition_func(node):
@@ -8407,18 +8829,20 @@ class DataSets:
 
 
 
-def find_node_ids_by_index(class_or_name, index_name: str, value, config_uid=None):
+def find_node_ids_by_index(class_or_name, index_name: str, value, config_uid=None, *, limit=None):
     cls = Node._resolve_node_class(class_or_name)
     if cls is None:
         raise ValueError(f"Unknown node class: {class_or_name}")
-    return cls.find_ids_by_index(index_name, value, config_uid)
+    return (cls.find_ids_by_index(index_name, value, config_uid) if limit is None else
+            cls.find_ids_by_index(index_name, value, config_uid, limit=limit))
 
 
-def findByIndex(class_or_name, index_name: str, value, config_uid=None):
+def findByIndex(class_or_name, index_name: str, value, config_uid=None, *, limit=None):
     cls = Node._resolve_node_class(class_or_name)
     if cls is None:
         raise ValueError(f"Unknown node class: {class_or_name}")
-    return cls.find_by_index(index_name, value, config_uid)
+    return (cls.find_by_index(index_name, value, config_uid) if limit is None else
+            cls.find_by_index(index_name, value, config_uid, limit=limit))
 
 
 def getByIndex(class_or_name, index_name: str, value, config_uid=None):
@@ -8451,14 +8875,27 @@ def _resolve_node_by_global_uid(global_uid: str):
         return None
 
 
-def findByGlobalIndex(index: str, value):
+def findByGlobalIndex(index: str, value, *, limit=None):
     store = Node._global_index_storage(index)
     if store is None:
         return {}
+    max_rows = max(1, int(os.getenv("NODA_GET_ALL_MAX_ROWS", "50000") or 50000))
+    if limit is not None:
+        requested = max(0, int(limit))
+        if requested > max_rows:
+            raise ValueError(f"findByGlobalIndex() limit cannot exceed {max_rows}")
+        if requested == 0:
+            return {}
     try:
-        ids = list(store.get(str(value), []) or [])
+        ids = store.get(str(value), []) or []
     except Exception:
         ids = []
+    if not isinstance(ids, (list, tuple)):
+        ids = list(ids)
+    if limit is None and len(ids) > max_rows:
+        raise RuntimeError(f"findByGlobalIndex() exceeds the safety limit {max_rows}")
+    if limit is not None:
+        ids = ids[:requested]
     out = {}
     for uid in ids:
         obj = _resolve_node_by_global_uid(uid)
@@ -8468,9 +8905,17 @@ def findByGlobalIndex(index: str, value):
 
 
 def getByGlobalIndex(index: str, value):
-    found = findByGlobalIndex(index, value)
-    for _uid, obj in found.items():
-        return obj
+    store = Node._global_index_storage(index)
+    if store is None:
+        return None
+    try:
+        ids = store.get(str(value), []) or []
+    except Exception:
+        return None
+    for uid in ids:
+        obj = _resolve_node_by_global_uid(uid)
+        if obj is not None:
+            return obj
     return None
 
 

@@ -133,9 +133,15 @@
       </label>
 
       <input id="q" class="form-control form-control-sm flex-grow-1" type="text" placeholder="Search...">
-
-      <button id="btnTable" class="btn btn-outline-secondary btn-sm" type="button">{{_('Table')}}</button>
-      <button id="btnGrid" class="btn btn-outline-secondary btn-sm" type="button">{{_('Grid')}}</button>
+      <div class="btn-group btn-group-sm nl-view-toggle" role="group" aria-label="{{ _('List view') }}">
+        <button id="btnTable" class="btn btn-outline-primary" type="button" aria-pressed="false">{{_('Table')}}</button>
+        <button id="btnGrid" class="btn btn-outline-primary" type="button" aria-pressed="false">{{_('Grid')}}</button>
+      </div>
+      <div id="sectionGridSort" hidden><div class="d-flex align-items-center gap-1">
+        <label for="sectionGridSortField" class="small text-nowrap">{{ _('Sort') }}</label>
+        <select id="sectionGridSortField" class="form-select form-select-sm" aria-label="{{ _('Sort') }}"></select>
+        <button id="sectionGridSortDirection" class="btn btn-outline-primary btn-sm" type="button" title="{{ _('Sort') }}" aria-label="{{ _('Sort') }}"></button>
+      </div></div>
 
       <button id="classVisibilityLink" class="btn btn-link btn-sm text-nowrap p-0" type="button" data-bs-toggle="modal" data-bs-target="#classVisibilityModal"></button>
 
@@ -162,6 +168,12 @@
 
     <div id="sectionFormHost" style="display:none; height:calc(100vh - 150px); min-height:520px;"></div>
     <div id="viewGrid" class="row g-2"></div>
+    <div id="sectionPagingNotice" class="text-muted small mt-2" hidden>{{ _('Pagination is unavailable for this search or repository.') }}</div>
+    <div id="sectionPager" class="mt-3" hidden>
+      <button id="sectionPrev" class="btn btn-outline-primary btn-sm" type="button">{{ _('Previous') }}</button>
+      <span id="sectionPageNumber" class="small mx-2"></span>
+      <button id="sectionNext" class="btn btn-outline-primary btn-sm" type="button">{{ _('Next') }}</button>
+    </div>
   </div>
 </div>
 
@@ -295,6 +307,7 @@ const apiSection    = {{ url_for('client.api_section_data')|tojson }};
 const apiCreate     = {{ url_for('client.api_node_create')|tojson }};
 const apiDelete     = {{ url_for('client.api_node_delete')|tojson }};
 const apiBulkDelete = {{ url_for('client.api_node_bulk_delete')|tojson }};
+const apiExtRawDelete = {{ url_for('client.api_extension_raw_node_delete')|tojson }};
 const apiEventWeb   = {{ url_for('client.api_node_event_web')|tojson }};
 const apiCommonEventWeb = {{ url_for('client.api_common_event_web')|tojson }};
 const apiTimerEventWeb  = {{ url_for('client.api_timer_event_web')|tojson }};
@@ -364,13 +377,24 @@ document.addEventListener('DOMContentLoaded',()=>{
   document.addEventListener('keydown',e=>{if(e.key==='Escape')nlExtHideContext();});
 });
 
-let mode = "grid";
+let mode = null; // null lets the server select the configured default
 let autoTimer = null;
 let searchTimer = null;
 let inFlight = false;
 let reloadQueued = false;
 let sectionRequestSerial = 0;
 let sectionInputTimer = null;
+let sectionPageCursors = [null];
+let sectionPageNumber = 0;
+let sectionPageSignature = null;
+let sectionSortHeader = '';
+let sectionSortDirection = 'asc';
+let sectionSortContext = null;
+const sectionPagingScanMessage = {{ _('Search without a text index scans the class.')|tojson }};
+const sectionPagingUnavailableMessage = {{ _('Pagination is unavailable for this search or repository.')|tojson }};
+const sectionPagingRebuildMessage = {{ _('To enable pagination, rebuild the index in the configurator. The current list is limited.')|tojson }};
+const sectionSortRebuildMessage = {{ _('To sort by this field, rebuild the index in the configurator.')|tojson }};
+const sectionPagingSemanticMessage = {{ _('Semantic search returns at most the configured candidate limit; the paging default is 1000.')|tojson }};
 
 let selected = new Set();
 let lastItems = []; // currently visible items
@@ -435,7 +459,7 @@ function updateClassVisibilityUi(classes){
     const current = readHiddenSectionClasses();
     if (ch.checked) current.delete(ch.dataset.classId); else current.add(ch.dataset.classId);
     writeHiddenSectionClasses(current);
-    render(lastRawItems, lastRawMeta, false);
+    loadSection();
   }));
 }
 
@@ -1029,7 +1053,7 @@ function wireDashboardDrag(root){
 
 
 function itemIsDeletable(it) {
-  return !!(it && !it.is_custom_process && !it.is_raw_node);
+  return !!(it && !it.is_custom_process && (!it.is_raw_node || (it.is_extension_managed && (it.raw_node_id || it.id))));
 }
 
 function itemFormUrl(it) {
@@ -1366,38 +1390,55 @@ async function doBulkDelete() {
   const itemByKey = new Map((lastItems||[]).map(it => [itemKey(it), it]));
   const arr = Array.from(selected.values())
     .map(k => itemByKey.get(k))
-    .filter(it => itemIsDeletable(it))
-    .map(it => [String(it.repo_id), String(it.class), String(it.id)]);
+    .filter(it => itemIsDeletable(it));
 
 if (!arr.length) {
   alert("No deletable items selected.");
-  return;
+  return false;
 }
 
-  if (!confirm(`Delete selected (${arr.length})?`)) return;
+  if (!confirm(`Delete selected (${arr.length})?`)) return false;
 
-  // группируем по (repo_id, class)
   const by = new Map();
-  for (const [repo_id, cls, id] of arr) {
-    const key = `${repo_id}:${cls}`;
+  const errors = [];
+  for (const it of arr) {
+    if (it.is_raw_node) continue;
+    const key = JSON.stringify([it.repo_id, it.class]);
     if (!by.has(key)) by.set(key, []);
-    by.get(key).push(id);
+    by.get(key).push(it);
   }
 
-  let deleted = 0, failed = 0;
-  for (const [key, ids] of by.entries()) {
-    const [repo_id, class_name] = key.split(":");
-    const r = await fetch(apiBulkDelete, {
-      method: "POST",
-      headers: {"Content-Type":"application/json"},
-      body: JSON.stringify({repo_id: Number(repo_id), class_name, ids})
-    });
-    const j = await r.json();
-    if (j.ok) deleted += (j.deleted || 0);
-    else failed += ids.length;
+  for (const [key, items] of by.entries()) {
+    const [repo_id, class_name] = JSON.parse(key);
+    try {
+      const r = await fetch(apiBulkDelete, {
+        method: "POST", headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({repo_id: Number(repo_id), class_name, ids: items.map(it => String(it.id))})
+      });
+      const j = await r.json();
+      if (!r.ok || !j.ok) throw new Error(j.error || 'Delete failed');
+      const failedIds = new Set((j.errors || []).map(e => String(e.id)));
+      for (const it of items) if (!failedIds.has(String(it.id))) selected.delete(itemKey(it));
+      for (const e of (j.errors || [])) errors.push(`${class_name}/${e.id}: ${e.error || 'Delete failed'}`);
+    } catch (e) {
+      errors.push(`${class_name}: ${e.message || String(e)}`);
+    }
   }
-  selected.clear();
-  document.getElementById("bulkStatus").textContent = `deleted=${deleted}, failed=${failed}`;
+  for (const it of arr.filter(it => it.is_raw_node)) {
+    try {
+      const r = await fetch(apiExtRawDelete, {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({raw_node_id: it.raw_node_id || it.id})
+      });
+      const j = await r.json();
+      if (!r.ok || !j.ok) throw new Error(j.error || 'Delete failed');
+      selected.delete(itemKey(it));
+    } catch (e) {
+      errors.push(`${it.class}/${it.id}: ${e.message || String(e)}`);
+    }
+  }
+  if (errors.length) alert(`Delete failed:\n${errors.join('\n')}`);
+  return true;
 }
 
 function render(items, meta, rememberPayload = true) {
@@ -1620,7 +1661,7 @@ function render(items, meta, rememberPayload = true) {
 bulkBtn = document.getElementById('btnBulkDelete');
 bulkStatus = document.getElementById('bulkStatus');
 if (bulkBtn) bulkBtn.onclick = async () => {
-  try { await doBulkDelete(); await loadSection(); }
+  try { if (await doBulkDelete()) await loadSection(); }
   catch(e){ alert(e.message || String(e)); }
 };
   }
@@ -1682,6 +1723,26 @@ if (bulkBtn) bulkBtn.onclick = async () => {
     }
   };
 
+  for (const [id, value] of [["btnTable", "table"], ["btnGrid", "grid"]]) {
+    const button = document.getElementById(id);
+    button.classList.toggle("active", mode === value);
+    button.setAttribute("aria-pressed", String(mode === value));
+  }
+  const gridSort = document.getElementById('sectionGridSort');
+  const gridSortField = document.getElementById('sectionGridSortField');
+  const gridSortDirection = document.getElementById('sectionGridSortDirection');
+  if (gridSort && gridSortField && gridSortDirection) {
+    const available = Array.isArray(meta?.sort_headers) ? meta.sort_headers : [];
+    const orderedHeaders = (Array.isArray(meta?.table_headers) ? meta.table_headers : [])
+      .filter(header => available.includes(header));
+    for (const header of available) if (!orderedHeaders.includes(header)) orderedHeaders.push(header);
+    gridSort.hidden = mode !== 'grid' || !orderedHeaders.length;
+    gridSortField.innerHTML = `<option value="">${escapeHtml({{ _('Newest first')|tojson }})}</option>` +
+      orderedHeaders.map(header => `<option value="${escapeHtml(header)}">${escapeHtml(header)}</option>`).join('');
+    gridSortField.value = sectionSortHeader;
+    gridSortDirection.disabled = !sectionSortHeader;
+    gridSortDirection.textContent = sectionSortDirection === 'asc' ? '↑' : '↓';
+  }
   if (mode === "table") {
     document.getElementById("viewTable").style.display = "";
     document.getElementById("viewGrid").style.display = "none";
@@ -1689,13 +1750,30 @@ if (bulkBtn) bulkBtn.onclick = async () => {
     const headers = (meta && meta.table_headers) ? meta.table_headers : [];
 
     const effectiveHeaders = headers.length ? headers : [{{ _('Object')|tojson }}];
-    document.getElementById("thead").innerHTML = `
+    const sortableHeaders = new Set(Array.isArray(meta?.sort_headers) ? meta.sort_headers : []);
+    const thead = document.getElementById("thead");
+    thead.innerHTML = `
       <tr>
         <th style="width:32px;"><input id="chkAll" type="checkbox"></th>
-        ${effectiveHeaders.map(h => `<th>${escapeHtml(h)}</th>`).join("")}
+        ${effectiveHeaders.map(h => {
+          if (!sortableHeaders.has(h)) return `<th>${escapeHtml(h)}</th>`;
+          const active = sectionSortHeader === h;
+          const aria = active ? (sectionSortDirection === 'asc' ? 'ascending' : 'descending') : 'none';
+          const arrow = active ? (sectionSortDirection === 'asc' ? ' ↑' : ' ↓') : ' ↕';
+          return `<th aria-sort="${aria}"><button type="button" class="btn btn-link btn-sm p-0 text-decoration-none" title="{{ _('Sort') }}" data-section-sort="${escapeHtml(h)}">${escapeHtml(h)}${arrow}</button></th>`;
+        }).join("")}
         <th style="min-width:150px;">${escapeHtml({{ _('Tags')|tojson }})}</th>
       </tr>
     `;
+    thead.querySelectorAll('[data-section-sort]').forEach(button => button.addEventListener('click', () => {
+      const header = button.getAttribute('data-section-sort') || '';
+      if (!header) return;
+      sectionSortDirection = sectionSortHeader === header && sectionSortDirection === 'asc' ? 'desc' : 'asc';
+      sectionSortHeader = header;
+      sectionPageCursors = [null];
+      sectionPageNumber = 0;
+      loadSection();
+    }));
 
     const renderTableTags = (tags) => {
       const rows = Array.isArray(tags) ? tags : [];
@@ -1968,12 +2046,41 @@ async function loadSection() {
   const requestSerial = ++sectionRequestSerial;
   const q = (document.getElementById("q").value || "").trim();
   const f = buildFilterParams();
+  const hiddenClasses = Array.from(readHiddenSectionClasses()).sort();
+  const pagingEnabled = !isDashboard;
+  const sortContext = JSON.stringify([q, f.index_filters || '', f.index_name || '', f.index_value || '', hiddenClasses, pagingEnabled]);
+  if (sortContext !== sectionSortContext) {
+    sectionSortContext = sortContext;
+    sectionSortHeader = '';
+    sectionSortDirection = 'asc';
+  }
+  const requestedSortHeader = sectionSortHeader;
+  const requestedSortDirection = sectionSortDirection;
+  const pageSignature = JSON.stringify([q, f.index_filters || '', f.index_name || '', f.index_value || '', f.tag || '', hiddenClasses, pagingEnabled, requestedSortHeader, requestedSortDirection]);
+  if (pageSignature !== sectionPageSignature) {
+    sectionPageSignature = pageSignature;
+    sectionPageCursors = [null];
+    sectionPageNumber = 0;
+  }
+  const requestedCursor = sectionPageCursors[sectionPageNumber];
   setStatus(q ? `Loading: ${q}` : "Loading...");
 
   try {
     const url = new URL(apiSection, window.location.origin);
     url.searchParams.set("section_code", sectionCode === "__empty__" ? "" : sectionCode);
     if (sectionConfigUid) url.searchParams.set("config_uid", sectionConfigUid);
+    const requestedMode = mode;
+    url.searchParams.set("view", requestedMode || "auto");
+    url.searchParams.set("omit_grid_table_values", "1");
+    if (!isDashboard && pagingEnabled) {
+      url.searchParams.set("paging", "1");
+      if (hiddenClasses.length) url.searchParams.set("hidden_classes", JSON.stringify(hiddenClasses));
+    }
+    if (requestedCursor) url.searchParams.set("cursor", requestedCursor);
+    if (requestedSortHeader) {
+      url.searchParams.set("sort_header", requestedSortHeader);
+      url.searchParams.set("sort_direction", requestedSortDirection);
+    }
     if (q) url.searchParams.set("q", q);
     if (f.index_filters) url.searchParams.set("index_filters", f.index_filters);
     if (f.index_name) url.searchParams.set("index_name", f.index_name);
@@ -2000,6 +2107,10 @@ async function loadSection() {
     const currentQ = (document.getElementById("q").value || "").trim();
     const currentF = buildFilterParams();
     const controlsChanged = (
+      mode !== requestedMode ||
+      sectionSortHeader !== requestedSortHeader || sectionSortDirection !== requestedSortDirection ||
+      JSON.stringify(Array.from(readHiddenSectionClasses()).sort()) !== JSON.stringify(hiddenClasses) ||
+      sectionPageCursors[sectionPageNumber] !== requestedCursor ||
       currentQ !== q ||
       String(currentF.index_filters || "") !== String(f.index_filters || "") ||
       String(currentF.index_name || "") !== String(f.index_name || "") ||
@@ -2018,6 +2129,10 @@ async function loadSection() {
       document.getElementById("viewTable").style.display = "none";
       document.getElementById("viewGrid").style.display = "none";
       document.getElementById("filtersPanel").style.display = "none";
+      const pager = document.getElementById("sectionPager");
+      if (pager) pager.hidden = true;
+      const pagingNotice = document.getElementById("sectionPagingNotice");
+      if (pagingNotice) pagingNotice.hidden = true;
       const classCmds = document.getElementById("classCmds");
       classCmds.style.display = "";
       classCmds.querySelectorAll('button').forEach((btn) => {
@@ -2052,6 +2167,26 @@ async function loadSection() {
       const toolbar = document.querySelector('.section-toolbar');
       if (toolbar) toolbar.style.display = '';
     }
+    if (!mode) mode = (j.meta || {}).web_list_view === "table" ? "table" : "grid";
+    const page = (j.meta || {}).page || {};
+    const pager = document.getElementById("sectionPager");
+    const pagingNotice = document.getElementById("sectionPagingNotice");
+    if (pagingNotice) {
+      pagingNotice.hidden = !pagingEnabled || (!!page.enabled && !page.search_scan && !page.semantic_limit && !page.sort_rebuild_index);
+      pagingNotice.textContent = page.rebuild_index ? `${sectionPagingRebuildMessage} (${page.rebuild_index.class} / ${page.rebuild_index.index})`
+        : page.search_scan ? sectionPagingScanMessage
+        : page.semantic_limit ? sectionPagingSemanticMessage
+        : page.sort_rebuild_index ? `${sectionSortRebuildMessage} (${page.sort_rebuild_index.class} / ${page.sort_rebuild_index.index})`
+        : sectionPagingUnavailableMessage;
+    }
+    if (pager) {
+      sectionPageCursors.length = sectionPageNumber + 1;
+      if (page.has_more && page.next_cursor) sectionPageCursors.push(page.next_cursor);
+      pager.hidden = !page.enabled || (sectionPageNumber === 0 && !page.has_more);
+      document.getElementById("sectionPrev").disabled = sectionPageNumber === 0;
+      document.getElementById("sectionNext").disabled = !page.has_more || !page.next_cursor;
+      document.getElementById("sectionPageNumber").textContent = String(sectionPageNumber + 1);
+    }
     render(j.items || [], j.meta || {});
     window.__lastAppliedSearch = q;
   } catch(e) {
@@ -2075,11 +2210,35 @@ async function loadSection() {
 }
 
 // --- UI wiring ---
+const sectionGridSortField = document.getElementById('sectionGridSortField');
+const sectionGridSortDirection = document.getElementById('sectionGridSortDirection');
+if (sectionGridSortField) sectionGridSortField.addEventListener('change', () => {
+  sectionSortHeader = sectionGridSortField.value;
+  sectionSortDirection = 'asc';
+  sectionPageCursors = [null];
+  sectionPageNumber = 0;
+  loadSection();
+});
+if (sectionGridSortDirection) sectionGridSortDirection.addEventListener('click', () => {
+  if (!sectionSortHeader) return;
+  sectionSortDirection = sectionSortDirection === 'asc' ? 'desc' : 'asc';
+  sectionPageCursors = [null];
+  sectionPageNumber = 0;
+  loadSection();
+});
+const sectionPrev = document.getElementById("sectionPrev");
+const sectionNext = document.getElementById("sectionNext");
+if (sectionPrev) sectionPrev.addEventListener("click", () => {
+  if (sectionPageNumber > 0) { sectionPageNumber--; loadSection(); }
+});
+if (sectionNext) sectionNext.addEventListener("click", () => {
+  if (sectionPageCursors[sectionPageNumber + 1]) { sectionPageNumber++; loadSection(); }
+});
 document.getElementById("btnRefresh").addEventListener("click", loadSection);
 const classVisibilitySelectAll = document.getElementById('classVisibilitySelectAll');
 if (classVisibilitySelectAll) classVisibilitySelectAll.addEventListener('click', () => {
   writeHiddenSectionClasses(new Set());
-  render(lastRawItems, lastRawMeta, false);
+  loadSection();
 });
 
 if (isDashboard) {
@@ -2149,12 +2308,14 @@ document.getElementById("btnSaveSoloSel").addEventListener("click", async () => 
 });
 
 document.getElementById("btnTable").addEventListener("click", () => {
+  if (mode === "table") return;
   mode = "table";
-  render(lastRawItems, lastRawMeta, false);
+  loadSection();
 });
 document.getElementById("btnGrid").addEventListener("click", () => {
+  if (mode === "grid") return;
   mode = "grid";
-  render(lastRawItems, lastRawMeta, false);
+  loadSection();
 });
 
 document.getElementById("q").addEventListener("keydown", (ev) => {
@@ -2227,7 +2388,7 @@ function wireCardClicks() {
   grid.dataset.cardClickHandler='1';
   grid.addEventListener('click',(e)=>{
     const card=e.target.closest('.node-card');
-    if(!card||e.target.closest('button,a,input,select,textarea,label'))return;
+    if(!card||e.target.closest('button,a,input,select,textarea,label,.nl-map'))return;
     const url=card.dataset.url;
     const winName=card.dataset.win||'_blank';
     if(url){const w=window.open(url,winName);if(w){try{w.focus()}catch(_){}}}

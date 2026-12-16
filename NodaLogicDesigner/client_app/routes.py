@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import itertools
 import os
 import ast
 import io
@@ -30,9 +31,11 @@ from flask_login import current_user, login_required
 from flask_babel import _, get_locale
 from functools import wraps
 from contextlib import contextmanager
+from collections import OrderedDict
 from werkzeug.security import check_password_hash
 
 from .nodalayout import render_nodalayout_html, DEFAULT_NL_CSS
+from .indexed_filter_pages import IndexedFilterMatcher, UnsupportedFilter
 from llm_credentials import chat_completion as _shared_chat_completion, message_content as _shared_message_content
 from . import models
 from . import ngenie_core
@@ -2848,14 +2851,14 @@ def _wrap_client_tpl_html(html: str, data: dict) -> str:
     except Exception:
         return html
 
-def _node_cover_html(repo: models.Repo, class_name: str, node_id: str, mode: str = "") -> str:
+def _node_cover_html(repo: models.Repo, class_name: str, node_id: str, mode: str = "", *, data=None, parsed=None) -> str:
 
     # NOTE: `mode` is kept for backward/forward compatibility.
     # Some callers (e.g. Table rows) may pass mode="table" to request a more
     # compact look in the future. Currently we render the same cover.
-    data = _fetch_node_data_for_repo(repo, class_name, node_id)
+    data = dict(data) if isinstance(data, dict) else _fetch_node_data_for_repo(repo, class_name, node_id)
     assets_base_dir = _userfiles_dir_for_repo(repo)
-    parsed = get_parsed_config(repo, models.db) or {}
+    parsed = parsed if isinstance(parsed, dict) else (get_parsed_config(repo, models.db) or {})
     cls_cfg_for_tags = ((parsed.get("classes") or {}).get(class_name) or {}) if isinstance(parsed, dict) else {}
     show_tags = bool(cls_cfg_for_tags.get("show_tag_cloud"))
     nl_context = _nl_context(repo, class_name=class_name, node_id=node_id)
@@ -3168,17 +3171,18 @@ def _node_storage_data_batch_direct(
     if not os.path.exists(db_path):
         return result
 
-    candidate_to_uids: Dict[str, List[str]] = {}
+    candidate_to_uids: Dict[str, List[Tuple[str, int]]] = {}
+    result_rank: Dict[str, int] = {}
     for raw_uid in requested:
         try:
             _, _, internal_id = _nodes_mod.parse_uid_any(raw_uid)
         except Exception:
             internal_id = raw_uid
         internal_id = str(internal_id or raw_uid).strip()
-        for candidate in (internal_id, raw_uid, f"{cfg_uid}${cls_name}${internal_id}"):
+        for rank, candidate in enumerate((internal_id, raw_uid, f"{cfg_uid}${cls_name}${internal_id}")):
             candidate = str(candidate or "").strip()
             if candidate:
-                candidate_to_uids.setdefault(candidate, []).append(raw_uid)
+                candidate_to_uids.setdefault(candidate, []).append((raw_uid, rank))
 
     keys = list(candidate_to_uids)
     try:
@@ -3200,9 +3204,10 @@ def _node_storage_data_batch_direct(
                     data = obj.get("_data") if isinstance(obj.get("_data"), dict) else obj
                     if not isinstance(data, dict):
                         continue
-                    for raw_uid in candidate_to_uids.get(str(storage_key), []):
-                        if result.get(raw_uid) is None:
+                    for raw_uid, rank in candidate_to_uids.get(str(storage_key), []):
+                        if raw_uid not in result_rank or rank < result_rank[raw_uid]:
                             result[raw_uid] = dict(data)
+                            result_rank[raw_uid] = rank
         finally:
             conn.close()
     except Exception:
@@ -3404,6 +3409,51 @@ def _link_view_needs_resolution(existing_view: Any, raw_ref: str, dataset_class:
     if expected and cls_name != expected:
         return False
     return True
+
+
+def _prefetch_section_nodeinput_data(repo, layout, rows, shared_cache):
+    """Batch linked-node reads for one bounded page of section cards."""
+    if not isinstance(shared_cache, dict):
+        return
+    links_cache = shared_cache.setdefault("layout_links", {})
+    layout_key = ("obj", id(layout)) if not isinstance(layout, str) else ("str", layout)
+    elements = links_cache.get(layout_key)
+    if elements is None:
+        elements = list(_walk_layout_find_link_elements(layout))
+        links_cache[layout_key] = elements
+    node_data_cache = shared_cache.setdefault("node_data", {})
+    pending = {}
+    for row in rows:
+        data = row.get("_data") if isinstance(row, dict) else None
+        if not isinstance(data, dict):
+            continue
+        for el in elements:
+            if str(el.get("type") or el.get("t") or "") not in ("NodeInput", "NodeLink"):
+                continue
+            raw_value = el.get("value")
+            if not isinstance(raw_value, str):
+                continue
+            field_name = raw_value[1:] if raw_value.startswith("@") else str(el.get("id") or "").strip()
+            raw_ref = str(data.get(field_name, "") or "").strip() if raw_value.startswith("@") else raw_value.strip()
+            dataset_class = str(el.get("dataset") or "").strip() if isinstance(el.get("dataset"), str) else ""
+            if not raw_ref or not field_name or not _link_view_needs_resolution(data.get(f"{field_name}_view"), raw_ref, dataset_class):
+                continue
+            try:
+                config_uid, class_name, node_id = _nodes_mod.parse_uid_any(raw_ref)
+            except Exception:
+                continue
+            config_uid = str(config_uid or repo.config_uid or "")
+            class_name = str(class_name or dataset_class or "").strip()
+            node_id = str(node_id or "").strip()
+            key = (config_uid, class_name, node_id)
+            if config_uid and class_name and node_id and class_name != "_User" and key not in node_data_cache:
+                pending.setdefault((config_uid, class_name), {})[raw_ref] = key
+    for (config_uid, class_name), references in pending.items():
+        data_by_uid = _node_storage_data_batch_direct(config_uid, class_name, list(references))
+        for raw_ref, key in references.items():
+            data = data_by_uid.get(raw_ref)
+            if isinstance(data, dict):
+                node_data_cache[key] = data
 
 
 def _fill_nodeinput_views(repo, parsed, layout, node_data, shared_cache: Optional[Dict[str, Any]] = None):
@@ -3725,6 +3775,7 @@ def normalize_sections(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
             ),
             "mobile_form_node": str(s.get("mobile_form_node") or s.get("mobileFormNode") or "").strip(),
             "web_form_node": str(s.get("web_form_node") or s.get("webFormNode") or "").strip(),
+            "web_list_view": "table" if (s.get("web_list_view") or s.get("webListView")) == "table" else "grid",
         })
     return out
 
@@ -4064,6 +4115,7 @@ def fetch_config_from_local_db(config_uid: str, user=None) -> Dict[str, Any]:
             "hide_web_client": bool(getattr(s, "hide_web_client", False)),
             "mobile_form_node": getattr(s, "mobile_form_node", "") or "",
             "web_form_node": getattr(s, "web_form_node", "") or "",
+            "web_list_view": getattr(s, "web_list_view", "grid") or "grid",
         })
 
     common_events = []
@@ -4482,7 +4534,48 @@ def _nodes_config_context(config_uid: str, parsed_config: Optional[Dict[str, Any
             pass
 
 
-def _text_like_index_ids_for_class(config_uid: str, class_name: str, q: str, limit: int | None = None) -> Optional[List[str]]:
+# Small, short-lived prefixes avoid rerunning expensive ranked searches on every
+# page. Entries contain IDs only; ACL is always checked on the current request.
+_ranked_prefix_cache = OrderedDict()
+_ranked_prefix_lock = threading.RLock()
+
+
+def _reset_ranked_prefix_cache_after_fork():
+    global _ranked_prefix_cache, _ranked_prefix_lock
+    _ranked_prefix_cache = OrderedDict()
+    _ranked_prefix_lock = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_ranked_prefix_cache_after_fork)
+
+
+def _ranked_index_stamp(node_cls, config_uid, definitions):
+    stamp = []
+    for idx in definitions:
+        if not isinstance(idx, dict):
+            continue
+        name = str(idx.get("name") or "").strip()
+        kind = str(idx.get("kind") or "hash_index").strip().lower()
+        if not name or kind not in ("text_index", "trigram_index", "text_index_full", "semantic", "semantic_index", "semanic_index"):
+            continue
+        try:
+            path = (node_cls._semantic_index_db_path(name, config_uid) if node_cls._is_semantic_index_kind(kind)
+                    else node_cls._text_search_db_path(name, config_uid))
+            files = []
+            for filename in (path, path + "-wal"):
+                try:
+                    info = os.stat(filename)
+                    files.append((info.st_size, info.st_mtime_ns))
+                except OSError:
+                    files.append(None)
+            stamp.append((os.path.abspath(path), tuple(files)))
+        except Exception:
+            return None
+    return tuple(stamp)
+
+
+def _text_like_index_ids_for_class(config_uid: str, class_name: str, q: str, limit: int | None = None, *, ranked_paging: bool = False) -> Optional[List[str]]:
     q = (q or "").strip()
     if not q:
         return None
@@ -4506,6 +4599,20 @@ def _text_like_index_ids_for_class(config_uid: str, class_name: str, q: str, lim
     if not idx_names:
         return None
 
+    requested_limit = limit
+    cache_key = None
+    stamp = _ranked_index_stamp(node_cls, config_uid, defs) if ranked_paging and limit and limit <= 10000 else None
+    if stamp is not None:
+        cache_key = (str(config_uid), str(class_name), q,
+                     json.dumps(defs, sort_keys=True, ensure_ascii=False, default=str), stamp)
+        with _ranked_prefix_lock:
+            cached = _ranked_prefix_cache.get(cache_key)
+            if cached and time.monotonic() - cached[0] < 15 and cached[1] >= int(limit):
+                _ranked_prefix_cache.move_to_end(cache_key)
+                return list(cached[2][:int(limit)]) if cached[3] else None
+            prior_capacity = cached[1] if cached and time.monotonic() - cached[0] < 15 else 0
+        limit = min(10000, max(1000, int(limit), prior_capacity * 2))
+
     out: List[str] = []
     seen = set()
     has_index_rows = False
@@ -4520,7 +4627,14 @@ def _text_like_index_ids_for_class(config_uid: str, class_name: str, q: str, lim
         except Exception:
             pass
         try:
-            ids = node_cls.find_ids_by_index(name, q, config_uid, limit=max(1, int(limit or 0) - len(out)) if limit else None)
+            requested = max(1, int(limit or 0) - len(out)) if limit else None
+            definition = node_cls._defined_index_def(name, config_uid)
+            if ranked_paging and node_cls._is_semantic_index_kind(node_cls._defined_index_kind(definition)):
+                ids = node_cls._semantic_find_ids(name, q, config_uid, page_limit=1000)
+                if requested is not None:
+                    ids = ids[:requested]
+            else:
+                ids = node_cls.find_ids_by_index(name, q, config_uid, limit=requested)
         except Exception as exc:
             # Do not turn a model/index failure into an apparently successful
             # unfiltered result without leaving a useful server-side trace.
@@ -4535,7 +4649,16 @@ def _text_like_index_ids_for_class(config_uid: str, class_name: str, q: str, lim
                     break
         if limit and len(out) >= int(limit):
             break
-    return out if has_index_rows else None
+    if cache_key is not None and _ranked_index_stamp(node_cls, config_uid, defs) == stamp:
+        with _ranked_prefix_lock:
+            _ranked_prefix_cache[cache_key] = (time.monotonic(), int(limit), tuple(out), has_index_rows)
+            _ranked_prefix_cache.move_to_end(cache_key)
+            # Keep both the entry count and retained IDs bounded.
+            while len(_ranked_prefix_cache) > 32 or sum(len(entry[2]) for entry in _ranked_prefix_cache.values()) > 20000:
+                _ranked_prefix_cache.popitem(last=False)
+    if not has_index_rows:
+        return None
+    return out[:int(requested_limit)] if requested_limit is not None else out
 
 
 def _nodes_storage_page(config_uid: str, class_name: str, *, offset: int, limit: int, q: str = "", index_name: str = "", index_value: str = "", index_filters: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
@@ -4565,19 +4688,19 @@ def _nodes_storage_page(config_uid: str, class_name: str, *, offset: int, limit:
         cur = conn.cursor()
 
         def fetch_items_by_ids(ids: List[str]) -> List[Dict[str, Any]]:
-            items: List[Dict[str, Any]] = []
-            for nid in (ids or [])[offset: offset + limit]:
-                try:
-                    cur.execute(f"SELECT value FROM {table} WHERE key = ?", (str(nid),))
-                    row = cur.fetchone()
-                    if not row:
-                        continue
-                    obj = unpack(row[0])
-                except Exception:
-                    obj = None
-                if obj is not None:
-                    items.append(obj)
-            return items
+            # One indexed SQLite query per batch, while preserving the order
+            # returned by relevance and secondary indexes (including duplicates).
+            page_ids = [str(nid) for nid in (ids or [])[offset:offset + limit]]
+            found = {}
+            for start in range(0, len(page_ids), 500):
+                batch = page_ids[start:start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                cur.execute(f"SELECT key, value FROM {table} WHERE key IN ({placeholders})", batch)
+                for key, blob in cur:
+                    obj = unpack(blob)
+                    if obj is not None:
+                        found[str(key)] = obj
+            return [found[nid] for nid in page_ids if nid in found]
 
         if index_filters:
             try:
@@ -4609,19 +4732,18 @@ def _nodes_storage_page(config_uid: str, class_name: str, *, offset: int, limit:
             order_path = os.path.join("node_storage", f"{class_name}_{config_uid}__creation_order.sqlite")
             return _nodes_mod._ordered_index.creation_page(order_path, db_path, offset=offset, limit=limit)["items"]
 
-        # slow path: q scan
-        cur.execute(f"SELECT value FROM {table}")
-        rows = cur.fetchall()
-        all_items = []
-        for (val_blob,) in rows:
-            obj = unpack(val_blob)
-            if obj is not None:
-                all_items.append(obj)
+        # Unindexed substring search still scans the class, but retain only
+        # the requested prefix rather than materialising every matching node.
+        import heapq
+        cap = max(0, int(offset) + int(limit))
+        if cap == 0:
+            return []
 
         def match(item: dict) -> bool:
             data = (item or {}).get("_data") or {}
+            if not isinstance(data, dict):
+                return False
             try:
-                # prefer precomputed _search_index
                 sidx = data.get("_search_index")
                 if isinstance(sidx, str) and q_lower in sidx.lower():
                     return True
@@ -4635,9 +4757,6 @@ def _nodes_storage_page(config_uid: str, class_name: str, *, offset: int, limit:
                     pass
             return False
 
-        filtered = [it for it in all_items if match(it)]
-
-        # mimic server sorting rule
         def sort_key(item: dict):
             d = (item or {}).get("_data") or {}
             if "_sort_string_desc" in d:
@@ -4646,9 +4765,41 @@ def _nodes_storage_page(config_uid: str, class_name: str, *, offset: int, limit:
                 return str(d.get("_sort_string") or "")
             return _node_id(item)
 
-        any_desc = any("_sort_string_desc" in ((it or {}).get("_data") or {}) for it in filtered)
-        filtered.sort(key=sort_key, reverse=any_desc)
-        return filtered[offset: offset + limit]
+        class ReverseKey:
+            __slots__ = ("value",)
+            def __init__(self, value):
+                self.value = value
+            def __lt__(self, other):
+                return self.value > other.value
+
+        ascending, descending = [], []
+        any_desc = False
+        cur.execute(f"SELECT value FROM {table}")
+        for ordinal, (val_blob,) in enumerate(cur):
+            obj = unpack(val_blob)
+            if not isinstance(obj, dict) or not match(obj):
+                continue
+            data = obj.get("_data") or {}
+            any_desc = any_desc or "_sort_string_desc" in data
+            key = sort_key(obj)
+            # Keep both ends because a descending marker can appear at the end
+            # of the scan. The ordinal reproduces Python's stable tie order.
+            asc_key = (key, ordinal)
+            asc_entry = (ReverseKey(asc_key), obj)
+            if len(ascending) < cap:
+                heapq.heappush(ascending, asc_entry)
+            elif asc_key < ascending[0][0].value:
+                heapq.heapreplace(ascending, asc_entry)
+            desc_entry = (key, -ordinal, obj)
+            if len(descending) < cap:
+                heapq.heappush(descending, desc_entry)
+            elif desc_entry[:2] > descending[0][:2]:
+                heapq.heapreplace(descending, desc_entry)
+        if any_desc:
+            result = [entry[2] for entry in sorted(descending, key=lambda x: x[:2], reverse=True)]
+        else:
+            result = [entry[1] for entry in sorted(ascending, key=lambda x: x[0].value)]
+        return result[offset:offset + limit]
     finally:
         conn.close()
 
@@ -14367,6 +14518,228 @@ def api_class_metadata():
     return jsonify({"ok": True, "class_obj": cls})
 
 
+def _section_filter_candidates(candidates, cls, config_uid, filters, parsed):
+    """Apply indexed AND filters to bounded batches while preserving order."""
+    with _nodes_config_context(config_uid, parsed):
+        with IndexedFilterMatcher(cls, config_uid, filters) as matcher:
+            iterator = iter(candidates)
+            while True:
+                batch = list(itertools.islice(iterator, 128))
+                if not batch:
+                    break
+                ids = [str(row.get("_section_storage_id") or "") for row in batch]
+                allowed = set(matcher.filter_ids(ids))
+                for row in batch:
+                    if str(row.get("_section_storage_id") or "") in allowed:
+                        yield row
+
+
+def _section_ranked_candidates(repo, class_name, boundary, tag_filter, accepted_count, page_size, query, parsed):
+    """Stream one class in its search-index order, retaining the rank as a key."""
+    source = os.path.join("node_storage", f"{class_name}_{repo.config_uid}.sqlite")
+    if not os.path.isfile(source):
+        return
+    offset = 0
+    if boundary:
+        rank = int(boundary[0])
+        if rank >= 999999999999:
+            return
+        source_key = (str(repo.config_uid), str(repo.id), str(class_name))
+        boundary_source = (boundary[1], boundary[2], boundary[3])
+        offset = rank + (1 if source_key <= boundary_source else 0)
+    while accepted_count() < page_size:
+        batch_size = max(128, page_size - accepted_count())
+        with _nodes_config_context(repo.config_uid, parsed):
+            indexed = _text_like_index_ids_for_class(repo.config_uid, class_name, query,
+                limit=offset + batch_size + 1, ranked_paging=True)
+            if indexed is None:
+                rows = _nodes_storage_page(repo.config_uid, class_name, offset=offset,
+                                           limit=batch_size + 1, q=query)
+                ranked = [(offset + i, str(row.get("_id") or (row.get("_data") or {}).get("_id") or ""), row)
+                          for i, row in enumerate(rows[:batch_size])]
+                has_more = len(rows) > batch_size
+                scanned = min(len(rows), batch_size)
+            else:
+                ids = [str(x) for x in indexed[offset:offset + batch_size]]
+                records = dict(_nodes_mod._ordered_index.read_records_with_keys(source, ids))
+                ranked = [(offset + i, uid, records[uid]) for i, uid in enumerate(ids) if uid in records]
+                has_more = len(indexed) > offset + batch_size
+                scanned = len(ids)
+        for rank, storage_id, record in ranked:
+            data = record.get("_data") or {}
+            if not isinstance(data, dict) or data.get("_hidden"):
+                continue
+            node_id = record.get("_id") or data.get("_id") or ""
+            if not _client_user_can_access_node(repo.config_uid, class_name, node_id, data):
+                continue
+            if tag_filter and tag_filter not in [str(tag.get("id") or "") for tag in _normalize_node_tags(data)]:
+                continue
+            row = dict(record)
+            row["_section_storage_id"] = storage_id
+            row["_section_rank"] = rank
+            yield row
+            if accepted_count() >= page_size:
+                return
+        if not has_more or not scanned:
+            break
+        offset += scanned
+
+
+def _section_creation_cursor_for_source(boundary, repo_uid, repo_id, class_name, order_path):
+    """Convert a global section boundary into one class's creation cursor."""
+    if boundary is None:
+        return None
+    stamp, bound_repo, bound_repo_id, bound_class, bound_id = boundary
+    source = (str(repo_uid), str(repo_id), str(class_name))
+    bound_source = (bound_repo, bound_repo_id, bound_class)
+    # The global order compares source before storage key on equal timestamps.
+    if source > bound_source:
+        key = ""  # exclude this source's entire equal-timestamp group
+    elif source < bound_source:
+        key = chr(0x10ffff) * 2  # include its equal-timestamp group
+    else:
+        key = bound_id
+    return json.dumps([_nodes_mod._ordered_index.signature(None) + ":" + os.path.basename(order_path),
+                       None, None, True, stamp, key], separators=(",", ":"))
+
+
+def _section_creation_candidates(repo, class_name, boundary, tag_filter, accepted_count, page_size, date_filter=None, hash_filter=None, query="", scan_batch_size=0):
+    """Yield at most page_size visible nodes from one local class in order."""
+    source = os.path.join("node_storage", f"{class_name}_{repo.config_uid}.sqlite")
+    if not os.path.isfile(source):
+        return
+    order = os.path.join("node_storage", f"{class_name}_{repo.config_uid}__creation_order.sqlite")
+    cursor = _section_creation_cursor_for_source(boundary, repo.config_uid, repo.id, class_name, order)
+    while accepted_count() < page_size:
+        if hash_filter:
+            hash_path, delta_path, values, negate = hash_filter
+            page = _nodes_mod._ordered_index.select_creation_hash_filter(
+                order, source, hash_path, delta_path, values,
+                limit=max(scan_batch_size, page_size - accepted_count()), cursor=cursor, negate=negate,
+                date_filter=date_filter)
+        elif date_filter:
+            date_path, field, low, high = date_filter
+            page = _nodes_mod._ordered_index.select_creation_date_filter(
+                order, source, date_path, field, date_from=low, date_to=high,
+                limit=max(scan_batch_size, page_size - accepted_count()), cursor=cursor)
+        else:
+            batch_size = max(scan_batch_size, 128 if query else 0, page_size - accepted_count())
+            page = _nodes_mod._ordered_index.select(order, source, limit=batch_size, cursor=cursor)
+        rows = _nodes_mod._ordered_index.read_records_with_keys(source, page["ids"])
+        for storage_id, record in rows:
+            data = record.get("_data") or {}
+            if not isinstance(data, dict) or data.get("_hidden"):
+                continue
+            if query:
+                needle = query.lower()
+                matched = False
+                for value in data.values():
+                    try:
+                        if needle in str(value).lower():
+                            matched = True
+                            break
+                    except Exception:
+                        continue
+                if not matched:
+                    continue
+            node_id = record.get("_id") or data.get("_id") or ""
+            if not _client_user_can_access_node(repo.config_uid, class_name, node_id, data):
+                continue
+            if tag_filter and tag_filter not in [str(tag.get("id") or "") for tag in _normalize_node_tags(data)]:
+                continue
+            row = dict(record)
+            row["_section_storage_id"] = str(storage_id)
+            yield row
+            if accepted_count() >= page_size:
+                return
+        if not page["has_more"]:
+            break
+        cursor = page["next_cursor"]
+
+
+def _section_date_sort_candidates(repo, class_name, boundary, tag_filter, accepted_count, page_size,
+                                  date_path, field, descending, date_filter=None, hash_filter=None, numeric=False, scan_batch_size=0):
+    """Yield visible date/numeric sorted records, including invalid values."""
+    source = os.path.join("node_storage", f"{class_name}_{repo.config_uid}.sqlite")
+    if not os.path.isfile(source):
+        return
+    cursor = None
+    if boundary:
+        source_key = (str(repo.config_uid), str(repo.id), str(class_name))
+        boundary_source = (boundary[1], boundary[2], boundary[3])
+        if source_key == boundary_source:
+            storage_key = boundary[4]
+        elif (source_key > boundary_source) == descending:
+            storage_key = "" if descending else chr(0x10ffff) * 2
+        else:
+            storage_key = chr(0x10ffff) * 2 if descending else ""
+        cursor = json.dumps(["number-sort-v1" if numeric else "date-sort-v1", os.path.basename(date_path), field, bool(descending),
+                             boundary[0], storage_key], separators=(",", ":"))
+    while accepted_count() < page_size:
+        page = _nodes_mod._ordered_index.select_date_sort(
+            date_path, source, field, limit=max(scan_batch_size, page_size - accepted_count()), cursor=cursor, descending=descending,
+            date_filter=date_filter, hash_filter=hash_filter, numeric=numeric)
+        for storage_id, record in _nodes_mod._ordered_index.read_records_with_keys(source, page["ids"]):
+            data = record.get("_data") or {}
+            if not isinstance(data, dict) or data.get("_hidden"):
+                continue
+            node_id = record.get("_id") or data.get("_id") or ""
+            if not _client_user_can_access_node(repo.config_uid, class_name, node_id, data):
+                continue
+            if tag_filter and tag_filter not in [str(tag.get("id") or "") for tag in _normalize_node_tags(data)]:
+                continue
+            row = dict(record)
+            row["_section_storage_id"] = str(storage_id)
+            yield row
+        if not page["has_more"]:
+            break
+        cursor = page["next_cursor"]
+
+
+def _section_hash_sort_candidates(repo, class_name, boundary, tag_filter, accepted_count, page_size,
+                                  hash_path, delta_path, descending, date_filter=None, hash_filter=None, scan_batch_size=0):
+    """Yield visible scalar hash-sorted records and their exact index keys."""
+    source = os.path.join("node_storage", f"{class_name}_{repo.config_uid}.sqlite")
+    if not os.path.isfile(source):
+        return
+    cursor = None
+    if boundary:
+        source_key = (str(repo.config_uid), str(repo.id), str(class_name))
+        boundary_source = (boundary[1], boundary[2], boundary[3])
+        if source_key == boundary_source:
+            storage_key = boundary[4]
+        elif (source_key > boundary_source) == descending:
+            storage_key = "" if descending else chr(0x10ffff) * 2
+        else:
+            storage_key = chr(0x10ffff) * 2 if descending else ""
+        cursor = json.dumps(["hash-sort-v1", os.path.basename(hash_path), bool(descending),
+                             boundary[0], storage_key], separators=(",", ":"))
+    while accepted_count() < page_size:
+        page = _nodes_mod._ordered_index.select_hash_sort(
+            hash_path, delta_path, source, limit=max(scan_batch_size, page_size - accepted_count()), cursor=cursor, descending=descending,
+            date_filter=date_filter, hash_filter=hash_filter)
+        records = dict(_nodes_mod._ordered_index.read_records_with_keys(source, [uid for _, uid in page["entries"]]))
+        for value, storage_id in page["entries"]:
+            record = records.get(storage_id)
+            if not isinstance(record, dict):
+                continue
+            data = record.get("_data") or {}
+            if not isinstance(data, dict) or data.get("_hidden"):
+                continue
+            node_id = record.get("_id") or data.get("_id") or ""
+            if not _client_user_can_access_node(repo.config_uid, class_name, node_id, data):
+                continue
+            if tag_filter and tag_filter not in [str(tag.get("id") or "") for tag in _normalize_node_tags(data)]:
+                continue
+            row = dict(record)
+            row["_section_storage_id"] = str(storage_id)
+            row["_section_sort_value"] = value
+            yield row
+        if not page["has_more"]:
+            break
+        cursor = page["next_cursor"]
+
+
 @client_bp.route("/api/section_data")
 @login_required
 def api_section_data():
@@ -14383,23 +14756,24 @@ def api_section_data():
     if raw_index_filters:
         try:
             parsed_filters = json.loads(raw_index_filters)
-            if isinstance(parsed_filters, list):
-                for flt in parsed_filters[:16]:
-                    if not isinstance(flt, dict):
-                        continue
-                    fname = str(flt.get("name") or flt.get("index_name") or "").strip()
-                    if not fname:
-                        continue
-                    index_filters.append({
-                        "name": fname,
-                        "op": str(flt.get("op") or flt.get("operator") or "eq").strip().lower(),
-                        "value": flt.get("value"),
-                        # Type comes from the server-produced filter metadata in the web UI.
-                        # Older clients omit it; Node keeps its legacy/default behavior then.
-                        "filter_type": str(flt.get("filter_type") or "").strip(),
-                    })
-        except Exception:
-            index_filters = []
+        except (ValueError, TypeError):
+            return jsonify({"ok": False, "error": "Invalid index_filters JSON"}), 400
+        if not isinstance(parsed_filters, list):
+            return jsonify({"ok": False, "error": "index_filters must be a list"}), 400
+        if len(parsed_filters) > 32:
+            return jsonify({"ok": False, "error": "At most 32 index filters are supported"}), 400
+        for flt in parsed_filters:
+            if not isinstance(flt, dict):
+                return jsonify({"ok": False, "error": "Each index filter must be an object"}), 400
+            fname = str(flt.get("name") or flt.get("index_name") or "").strip()
+            if not fname:
+                return jsonify({"ok": False, "error": "An index filter has no name"}), 400
+            index_filters.append({
+                "name": fname,
+                "op": str(flt.get("op") or flt.get("operator") or "eq").strip().lower(),
+                "value": flt.get("value"),
+                "filter_type": str(flt.get("filter_type") or "").strip(),
+            })
     tag_filter = (request.args.get("tag") or "").strip()
 
     if section_code == RAW_NODES_SECTION_CODE:
@@ -14431,6 +14805,13 @@ def api_section_data():
     else:
         configured_section_meta, configured_section_repo = None, None
     section_form_url = ""
+    stored_list_view = _client_db_section_form_ref(configured_section_repo, section_code, "web_list_view") if configured_section_meta is not None else ""
+    default_list_view = "table" if (stored_list_view or (configured_section_meta or {}).get("web_list_view")) == "table" else "grid"
+    requested_list_view = request.args.get("view")
+    # Old API callers receive cards unless they opt into the new view parameter.
+    list_view = default_list_view if requested_list_view == "auto" else (requested_list_view if requested_list_view in ("table", "grid") else "grid")
+    if section_code == DASHBOARD_SECTION_CODE:
+        list_view = "grid"
     if configured_section_meta is not None:
         raw_section_node = str((configured_section_meta or {}).get("web_form_node") or "").strip()
         if not raw_section_node:
@@ -14500,6 +14881,357 @@ def api_section_data():
     except Exception as e:
         print("section validity check failed:", e)
 
+    section_page_size = 50
+    try:
+        raw_hidden_classes = json.loads(request.args.get("hidden_classes") or "[]")
+        hidden_classes = {str(x) for x in raw_hidden_classes[:1000] if isinstance(x, str)} if isinstance(raw_hidden_classes, list) else set()
+    except (ValueError, TypeError):
+        hidden_classes = set()
+    hidden_signature = json.dumps(sorted(hidden_classes), ensure_ascii=False, separators=(",", ":"))
+    date_filter_request = None
+    hash_filter_request = None
+    recognized_filters = 0
+    for candidate in index_filters:
+        filter_type = str(candidate.get("filter_type") or "string").lower()
+        operation = candidate.get("op") or "eq"
+        value = candidate.get("value")
+        if filter_type == "date" and date_filter_request is None:
+            if operation in ("between", "range"):
+                if isinstance(value, dict):
+                    low, high = value.get("from"), value.get("to")
+                elif isinstance(value, (list, tuple)) and len(value) == 2:
+                    low, high = value
+                else:
+                    return jsonify({"ok": False, "error": "Date range requires [from, to]"}), 400
+            elif operation == "eq":
+                low = high = value
+            elif operation == "gte":
+                low, high = value, None
+            elif operation == "lte":
+                low, high = None, value
+            else:
+                low = high = None
+            if operation in ("between", "range", "eq", "gte", "lte") and not (operation == "eq" and value in (None, "")):
+                date_filter_request = (str(candidate.get("name") or ""), low, high)
+                recognized_filters += 1
+        elif filter_type == "string" and hash_filter_request is None:
+            if (operation in ("eq", "=", "==") and isinstance(value, str)
+                    and value.strip() and "$" not in value):
+                hash_filter_request = (str(candidate.get("name") or ""), value.strip(), False, False)
+                recognized_filters += 1
+        elif filter_type == "boolean" and hash_filter_request is None:
+            if operation in ("eq", "=", "==", "ne", "!=", "<>"):
+                wanted = _nodes_mod.Node._filter_bool(value)
+                is_true = wanted is True
+                if operation in ("ne", "!=", "<>"):
+                    is_true = not is_true
+                hash_filter_request = (str(candidate.get("name") or ""), "", True, not is_true)
+                recognized_filters += 1
+    requested_filter = date_filter_request or hash_filter_request
+    filter_names = {str(f.get("name") or "") for f in index_filters}
+    compatible_filter = (not index_filters and not index_name) or (
+        bool(index_filters) and (not index_name or index_name in filter_names))
+    generic_filters = bool(index_filters) and recognized_filters != len(index_filters)
+    # String equality is normally optimized as a hash lookup. A configured
+    # text index must instead use the generic text membership matcher.
+    if not generic_filters and hash_filter_request:
+        candidate_name = hash_filter_request[0]
+        for repo in repos:
+            parsed = get_parsed_config(repo, models.db) or {}
+            for c in (parsed.get('classes_by_section') or {}).get(section_code, []):
+                for idx in c.get('indexes') or []:
+                    if (isinstance(idx, dict) and str(idx.get('name') or '') == candidate_name and
+                            str(idx.get('kind') or idx.get('type') or '').lower() in ('text_index', 'text_index_full', 'trigram_index')):
+                        generic_filters = True
+                        break
+                if generic_filters:
+                    break
+            if generic_filters:
+                break
+    if generic_filters:
+        date_filter_request = hash_filter_request = None
+    section_paging = (request.args.get("paging") == "1" and not is_dashboard and
+                      compatible_filter and not section_form_url)
+    # Remote repositories keep their existing contract until they expose the
+    # same global cursor and access semantics.
+    if section_paging:
+        current_url = (request.host_url or "").rstrip("/")
+        if any((r.base_url or "").strip().rstrip("/") not in ("", current_url) for r in repos):
+            section_paging = False
+    # Preserve each class's index ranking when paging ranked searches.
+    ranked_page = False
+    semantic_ranked_page = False
+    if section_paging and q:
+        ranked_kinds = {"text_index", "text_index_full", "trigram_index", "semantic", "semantic_index", "semanic_index"}
+        for repo in repos:
+            parsed = get_parsed_config(repo, models.db) or {}
+            for c in (parsed.get("classes_by_section") or {}).get(section_code, []):
+                cn = str(c.get("name") or "")
+                if (not cn or _is_singleton_class_type(c) or c.get("hidden") or
+                    c.get("hide_web_client") or c.get("hideWebClient") or _is_print_form_class_type(c) or
+                    f"{int(repo.id)}:{cn}" in hidden_classes or
+                    not _client_user_can_access_class(repo.config_uid, cn)):
+                    continue
+                if not os.path.isfile(os.path.join("node_storage", f"{cn}_{repo.config_uid}.sqlite")):
+                    continue
+                try:
+                    with _nodes_config_context(repo.config_uid, parsed):
+                        cls = _load_server_node_class(repo.config_uid, cn)
+                        indexes = cls._get_defined_indexes(repo.config_uid)
+                except Exception:
+                    section_paging = False
+                    break
+                kinds = {cls._defined_index_kind(idx) for idx in indexes if isinstance(idx, dict)}
+                if kinds.intersection(ranked_kinds):
+                    ranked_page = True
+                if any(cls._is_semantic_index_kind(kind) for kind in kinds):
+                    semantic_ranked_page = True
+            if not section_paging:
+                break
+    if section_paging and ranked_page and index_filters:
+        generic_filters = True
+        date_filter_request = hash_filter_request = None
+    generic_filter_classes = {}
+    paging_rebuild_index = None
+    if section_paging and generic_filters:
+        try:
+            for repo in repos:
+                parsed = get_parsed_config(repo, models.db) or {}
+                for c in (parsed.get("classes_by_section") or {}).get(section_code, []):
+                    cn = str(c.get("name") or "")
+                    if (not cn or _is_singleton_class_type(c) or c.get("hidden") or
+                        c.get("hide_web_client") or c.get("hideWebClient") or _is_print_form_class_type(c) or
+                        f"{int(repo.id)}:{cn}" in hidden_classes or
+                        not _client_user_can_access_class(repo.config_uid, cn)):
+                        continue
+                    if not os.path.isfile(os.path.join("node_storage", f"{cn}_{repo.config_uid}.sqlite")):
+                        continue
+                    with _nodes_config_context(repo.config_uid, parsed):
+                        cls = _load_server_node_class(repo.config_uid, cn)
+                        for item in index_filters:
+                            filter_name = str(item.get("name") or "")
+                            definition = cls._defined_index_def(filter_name, repo.config_uid)
+                            if (definition and cls._defined_index_kind(definition) == "hash_index" and
+                                    not cls._hash_index_v2_exists(filter_name, repo.config_uid)):
+                                raise UnsupportedFilter('Hash index requires rebuilding', index_name=filter_name, reason='legacy_hash')
+                        with IndexedFilterMatcher(cls, repo.config_uid, index_filters, validate_only=True):
+                            pass
+                    generic_filter_classes[(repo.id, cn)] = (cls, parsed)
+        except UnsupportedFilter as exc:
+            if exc.reason == 'legacy_hash':
+                paging_rebuild_index = {"index": exc.index_name, "class": cn}
+            section_paging = False
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RuntimeError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 409
+    date_filter_by_class = {}
+    hash_filter_by_class = {}
+    if section_paging and date_filter_request:
+        index_id, low, high = date_filter_request
+        try:
+            low_key = _nodes_mod._ordered_index.date_key(low, required=True)
+            high_key = _nodes_mod._ordered_index.date_key(high, required=True)
+            if low_key and high_key and low_key > high_key:
+                raise ValueError("Period start is after period end")
+            for repo in repos:
+                parsed = get_parsed_config(repo, models.db) or {}
+                for c in (parsed.get("classes_by_section") or {}).get(section_code, []):
+                    cn = str(c.get("name") or "")
+                    if (not cn or _is_singleton_class_type(c) or c.get("hidden") or
+                        c.get("hide_web_client") or c.get("hideWebClient") or _is_print_form_class_type(c) or
+                        f"{int(repo.id)}:{cn}" in hidden_classes or
+                        not _client_user_can_access_class(repo.config_uid, cn)):
+                        continue
+                    if not os.path.isfile(os.path.join("node_storage", f"{cn}_{repo.config_uid}.sqlite")):
+                        continue
+                    try:
+                        cls = _load_server_node_class(repo.config_uid, cn)
+                    except Exception:
+                        section_paging = False
+                        break
+                    idx = cls._defined_index_def(index_id, repo.config_uid)
+                    if not idx:
+                        date_filter_by_class[(repo.id, cn)] = None
+                        continue
+                    if cls._defined_index_kind(idx) != "date_index":
+                        section_paging = False
+                        break
+                    field = cls._date_index_field(idx)
+                    date_path = cls._ordered_index_path(repo.config_uid, index_id)
+                    # Match the existing date-filter error instead of silently
+                    # showing an unfiltered or incomplete page.
+                    with _nodes_mod._ordered_index.locked(date_path) as date_conn:
+                        if not _nodes_mod._ordered_index.ready(date_conn, field):
+                            raise RuntimeError("Date index is not built or its field changed; rebuild class indexes")
+                    date_filter_by_class[(repo.id, cn)] = (date_path, field, low, high)
+                if not section_paging:
+                    break
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        except RuntimeError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 409
+    if section_paging and hash_filter_request:
+        index_id, value, is_boolean, negate = hash_filter_request
+        for repo in repos:
+            parsed = get_parsed_config(repo, models.db) or {}
+            for c in (parsed.get("classes_by_section") or {}).get(section_code, []):
+                cn = str(c.get("name") or "")
+                if (not cn or _is_singleton_class_type(c) or c.get("hidden") or
+                    c.get("hide_web_client") or c.get("hideWebClient") or _is_print_form_class_type(c) or
+                    f"{int(repo.id)}:{cn}" in hidden_classes or
+                    not _client_user_can_access_class(repo.config_uid, cn)):
+                    continue
+                if not os.path.isfile(os.path.join("node_storage", f"{cn}_{repo.config_uid}.sqlite")):
+                    continue
+                try:
+                    cls = _load_server_node_class(repo.config_uid, cn)
+                except Exception:
+                    section_paging = False
+                    break
+                idx = cls._defined_index_def(index_id, repo.config_uid)
+                if not idx:
+                    hash_filter_by_class[(repo.id, cn)] = None
+                    continue
+                if cls._defined_index_kind(idx) != "hash_index" or not cls._hash_index_v2_exists(index_id, repo.config_uid):
+                    # Old index formats retain the legacy path; do not silently
+                    # change matching or force a rebuild during list rendering.
+                    if cls._defined_index_kind(idx) == "hash_index":
+                        paging_rebuild_index = {"index": index_id, "class": cn}
+                    section_paging = False
+                    break
+                if is_boolean:
+                    # Boolean indexes treat any case of the key "true" as true;
+                    # false is its complement, including missing fields.
+                    variants = [''.join(chars) for chars in itertools.product(*[(ch.lower(), ch.upper()) for ch in 'true'])]
+                else:
+                    # This mirrors find_ids_by_index's non-reference variants.
+                    variants = [value, f"{cn}${value}", f"{repo.config_uid}${cn}${value}"]
+                hash_filter_by_class[(repo.id, cn)] = (cls._text_search_db_path(index_id, repo.config_uid),
+                    cls._defined_index_delta_path(index_id, repo.config_uid), variants, negate)
+            if not section_paging:
+                break
+    sort_header = str(request.args.get("sort_header") or "").strip()
+    sort_direction = str(request.args.get("sort_direction") or "asc").lower()
+    if sort_direction not in ("asc", "desc"):
+        return jsonify({"ok": False, "error": "Invalid sort direction"}), 400
+    sortable_dates = {}
+    sort_target = None
+    sort_rebuild_index = None
+    if section_paging and not q and not any(
+        isinstance(c, dict) and str(c.get("section") or "") == section_code
+        for c in (extension_state.get("classes") or [])
+    ):
+        candidates = []
+        for repo in repos:
+            parsed = get_parsed_config(repo, models.db) or {}
+            for c in (parsed.get("classes_by_section") or {}).get(section_code, []):
+                cn = str(c.get("name") or "")
+                if (not cn or c.get("hidden") or c.get("hide_web_client") or c.get("hideWebClient") or
+                    _is_print_form_class_type(c) or f"{int(repo.id)}:{cn}" in hidden_classes or
+                    not _client_user_can_access_class(repo.config_uid, cn)):
+                    continue
+                candidates.append((repo, c))
+        if candidates and not any(_is_singleton_class_type(c) for _, c in candidates):
+            per_class = {}
+            for repo, c in candidates:
+                cn = str(c.get("name") or "")
+                source = os.path.join("node_storage", f"{cn}_{repo.config_uid}.sqlite")
+                if not os.path.isfile(source):
+                    continue
+                class_dates = {}
+                old_sort_candidates = []
+                try:
+                    cls = _load_server_node_class(repo.config_uid, cn)
+                    # Index definitions belong to the installed repository
+                    # configuration. Resolve them once per class in that
+                    # context, instead of querying Designer for every
+                    # column/index pair on every section refresh.
+                    parsed_for_repo = get_parsed_config(repo, models.db) or {}
+                    with _nodes_config_context(repo.config_uid, parsed_for_repo):
+                        definitions = {
+                            str(idx.get("name") or "").strip(): idx
+                            for idx in cls._get_defined_indexes(repo.config_uid)
+                            if isinstance(idx, dict) and str(idx.get("name") or "").strip()
+                        }
+                    table_specs = str(c.get("display_image_table") or "").split(",")
+                    schema = _ngenie_parse_data_structure(c.get("data_structure") or "")
+                    scalar_fields = {str(f.get("name") or "") for f in (schema.get("fields") or [])
+                                     if str(f.get("kind") or "").lower() == "string"}
+                    numeric_fields = {str(f.get("name") or "") for f in (schema.get("fields") or [])
+                                      if str(f.get("kind") or "").lower() == "number"}
+                    title_counts = {}
+                    for raw in table_specs:
+                        title = raw.strip().partition("|")[0].strip()
+                        if title:
+                            title_counts[title] = title_counts.get(title, 0) + 1
+                    for raw in table_specs:
+                        title, sep, spec = raw.strip().partition("|")
+                        title = title.strip()
+                        if not title or title_counts.get(title) != 1 or not sep or not spec.strip().startswith("@"):
+                            continue
+                        field = spec.strip()[1:].strip()
+                        if not field or "." in field:
+                            continue
+                        for raw_idx in c.get("indexes") or []:
+                            if not isinstance(raw_idx, dict):
+                                continue
+                            name = str(raw_idx.get("name") or "").strip()
+                            idx = definitions.get(name) if name else None
+                            if not idx:
+                                continue
+                            kind = cls._defined_index_kind(idx)
+                            if kind == "date_index" and cls._date_index_field(idx) == field:
+                                path = cls._ordered_index_path(repo.config_uid, name)
+                                if not os.path.isfile(path):
+                                    continue
+                                with _nodes_mod._ordered_index.locked(path) as con:
+                                    if not _nodes_mod._ordered_index.ready(con, field):
+                                        continue
+                                class_dates[title] = ("date", path, field, "")
+                            elif (kind == "hash_index" and field in numeric_fields and
+                                  str(idx.get("keys") or "").strip() == field):
+                                class_dates[title] = ("number", cls._numeric_sort_path(repo.config_uid, name), field, "")
+                            elif (kind == "hash_index" and field in scalar_fields and
+                                  str(idx.get("keys") or "").strip() == field and
+                                  cls._hash_index_v2_exists(name, repo.config_uid)):
+                                class_dates[title] = ("string", cls._text_search_db_path(name, repo.config_uid), field,
+                                    cls._defined_index_delta_path(name, repo.config_uid))
+                            elif (kind == "hash_index" and field in scalar_fields and
+                                  str(idx.get("keys") or "").strip() == field):
+                                old_sort_candidates.append((title, name))
+                    if sort_rebuild_index is None:
+                        for title, name in old_sort_candidates:
+                            if title not in class_dates:
+                                sort_rebuild_index = {"index": name, "class": cn}
+                                break
+                except Exception:
+                    class_dates = {}
+                per_class[(repo.id, cn)] = class_dates
+            if per_class:
+                common_titles = set.intersection(*(set(values) for values in per_class.values()))
+                for title in common_titles:
+                    if len({values[title][0] for values in per_class.values()}) == 1:
+                        sortable_dates[title] = {key: values[title] for key, values in per_class.items()}
+
+    if sort_header:
+        sort_target = sortable_dates.get(sort_header)
+        if not sort_target:
+            return jsonify({"ok": False, "error": "This column cannot be sorted in the current view"}), 400
+    sort_signature = json.dumps([sort_header, sort_direction if sort_header else ""], ensure_ascii=False, separators=(",", ":"))
+    filter_signature = json.dumps(index_filters, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    page_boundary = None
+    raw_cursor = request.args.get("cursor")
+    if section_paging and raw_cursor:
+        try:
+            token = json.loads(raw_cursor)
+            if (not isinstance(token, list) or len(token) != 13 or
+                token[:8] != ["section-created-v1", str(section_code), section_config_uid, tag_filter, hidden_signature, filter_signature, sort_signature, q] or
+                not all(isinstance(x, str) for x in token[8:])):
+                raise ValueError()
+            page_boundary = tuple(token[8:])
+        except (ValueError, TypeError):
+            return jsonify({"ok": False, "error": "Invalid section page cursor"}), 400
     merged: List[Dict[str, Any]] = []
     any_desc = False
 
@@ -14546,6 +15278,10 @@ def api_section_data():
 
     def build_table_values(spec: str, data: dict, repo, parsed, shared_cache) -> Tuple[List[str], Dict[str, str]]:
         specs = parse_table_spec(spec)
+        # Cards do not display table cells.  The browser explicitly opts in;
+        # other API callers keep the complete payload by default.
+        if list_view == "grid" and request.args.get("omit_grid_table_values") == "1":
+            return [title or "" for title, _, _ in specs], {}
         headers = []
         values = {}
         for title, key_or_val, is_field in specs:
@@ -14722,6 +15458,8 @@ def api_section_data():
             cn = c.get("name")
             if not cn:
                 continue
+            if section_paging and f"{int(repo.id)}:{cn}" in hidden_classes:
+                continue
 
             ctype = c.get("class_type") or "data_node"
 
@@ -14773,7 +15511,8 @@ def api_section_data():
 
                 # cover html for web (priority: display_image_web else cover_image)
                 display_image_html = ""
-                display_image_html = build_cover_html(cover_render_layout, data, cn, node_id, bool(c.get("show_tag_cloud")), repo_render_cache)
+                if list_view != "table":
+                    display_image_html = build_cover_html(cover_render_layout, data, cn, node_id, bool(c.get("show_tag_cloud")), repo_render_cache)
                 # try:
                 #     if (cover_web_layout or "").strip():
                 #         display_image_html = str(render_nodalayout_html(cover_web_layout, data))
@@ -14814,73 +15553,127 @@ def api_section_data():
 
             # data_node
             try:
-                nodes = _fetch_nodes_for_class(
-                    repo,
-                    config_uid=repo.config_uid,
-                    class_name=cn,
-                    q=q,
-                    limit=DEFAULT_LIMIT_PER_CLASS,
-                    index_name=index_name,
-                    index_value=index_value,
-                    index_filters=index_filters,
-                    parsed_config=parsed,
-                )
+                if section_paging:
+                    class_start = len(merged)
+                    if date_filter_request and (repo.id, cn) not in date_filter_by_class:
+                        nodes = []
+                    elif date_filter_request and date_filter_by_class[(repo.id, cn)] is None:
+                        nodes = []
+                    elif hash_filter_request and not hash_filter_by_class.get((repo.id, cn)):
+                        nodes = []
+                    elif ranked_page:
+                        nodes = _section_ranked_candidates(repo, cn, page_boundary, tag_filter,
+                            lambda: len(merged) - class_start, section_page_size + 1, q, parsed)
+                    elif sort_target:
+                        sort_index = sort_target.get((repo.id, cn))
+                        if not sort_index:
+                            nodes = []
+                        elif sort_index[0] in ("date", "number"):
+                            nodes = _section_date_sort_candidates(repo, cn, page_boundary, tag_filter,
+                                lambda: len(merged) - class_start, section_page_size + 1,
+                                sort_index[1], sort_index[2], sort_direction == "desc",
+                                date_filter=date_filter_by_class.get((repo.id, cn)),
+                                hash_filter=hash_filter_by_class.get((repo.id, cn)),
+                                numeric=sort_index[0] == "number", scan_batch_size=128 if generic_filters else 0)
+                        else:
+                            nodes = _section_hash_sort_candidates(repo, cn, page_boundary, tag_filter,
+                                lambda: len(merged) - class_start, section_page_size + 1,
+                                sort_index[1], sort_index[3], sort_direction == "desc",
+                                date_filter=date_filter_by_class.get((repo.id, cn)),
+                                hash_filter=hash_filter_by_class.get((repo.id, cn)),
+                                scan_batch_size=128 if generic_filters else 0)
+                    else:
+                        nodes = _section_creation_candidates(repo, cn, page_boundary, tag_filter,
+                            lambda: len(merged) - class_start, section_page_size + 1,
+                            date_filter=date_filter_by_class.get((repo.id, cn)),
+                            hash_filter=hash_filter_by_class.get((repo.id, cn)), query=q,
+                            scan_batch_size=128 if generic_filters else 0)
+                    if generic_filters:
+                        generic_class = generic_filter_classes.get((repo.id, cn))
+                        nodes = (_section_filter_candidates(nodes, generic_class[0], repo.config_uid,
+                                 index_filters, generic_class[1]) if generic_class else [])
+                else:
+                    nodes = _fetch_nodes_for_class(
+                        repo,
+                        config_uid=repo.config_uid,
+                        class_name=cn,
+                        q=q,
+                        limit=DEFAULT_LIMIT_PER_CLASS,
+                        index_name=index_name,
+                        index_value=index_value,
+                        index_filters=index_filters,
+                        parsed_config=parsed,
+                    )
             except (ValueError, RuntimeError) as exc:
                 return jsonify({"ok": False, "error": str(exc)}), 409
-            for n in nodes:
-                data = n.get("_data") or {}
-                node_id = n.get("_id") or data.get("_id") or ""
+            try:
+                if section_paging and list_view != "table":
+                    # The source generator otherwise waits for each rendered
+                    # item to update its accepted count. Keep the lookahead
+                    # bounded, then resolve shared links in grouped reads.
+                    nodes = list(itertools.islice(nodes, section_page_size + 1))
+                    _prefetch_section_nodeinput_data(repo, cover_render_layout, nodes, repo_render_cache)
+                for n in nodes:
+                    data = n.get("_data") or {}
+                    node_id = n.get("_id") or data.get("_id") or ""
 
-                if isinstance(data, dict) and data.get("_hidden"):
-                    continue
+                    if isinstance(data, dict) and data.get("_hidden"):
+                        continue
 
-                if not _client_user_can_access_node(repo.config_uid, cn, node_id, data if isinstance(data, dict) else {}):
-                    continue
+                    if not _client_user_can_access_node(repo.config_uid, cn, node_id, data if isinstance(data, dict) else {}):
+                        continue
 
-                item_tag_ids = remember_tags(data, bool(c.get("show_tag_cloud")))
-                if tag_filter and tag_filter not in item_tag_ids:
-                    continue
+                    item_tag_ids = remember_tags(data, bool(c.get("show_tag_cloud")))
+                    if tag_filter and tag_filter not in item_tag_ids:
+                        continue
 
-                # cover html for web (priority: display_image_web else cover_image)
-                display_image_html = ""
-                display_image_html = build_cover_html(cover_render_layout, data, cn, node_id, bool(c.get("show_tag_cloud")), repo_render_cache)
-                # try:
-                #     if (cover_web_layout or "").strip():
-                #         display_image_html = str(render_nodalayout_html(cover_web_layout, data))
-                #     else:
-                #         display_image_html = str(render_nodalayout_html(cover_layout, data))
-                # except Exception:
-                #     display_image_html = ""
+                    # cover html for web (priority: display_image_web else cover_image)
+                    display_image_html = ""
+                    if list_view != "table":
+                        display_image_html = build_cover_html(cover_render_layout, data, cn, node_id, bool(c.get("show_tag_cloud")), repo_render_cache)
+                    # try:
+                    #     if (cover_web_layout or "").strip():
+                    #         display_image_html = str(render_nodalayout_html(cover_web_layout, data))
+                    #     else:
+                    #         display_image_html = str(render_nodalayout_html(cover_layout, data))
+                    # except Exception:
+                    #     display_image_html = ""
 
-                # table values (display_image_table spec)
-                tv_headers, tv = build_table_values(cover_table_layout, data, repo, parsed, repo_render_cache)
-                for h in tv_headers:
-                    if h not in table_headers_set:
-                        table_headers_set.add(h)
-                        table_headers.append(h)
+                    # table values (display_image_table spec)
+                    tv_headers, tv = build_table_values(cover_table_layout, data, repo, parsed, repo_render_cache)
+                    for h in tv_headers:
+                        if h not in table_headers_set:
+                            table_headers_set.add(h)
+                            table_headers.append(h)
 
-                merged.append({
-                    "repo": repo.name,
-                    "repo_id": repo.id,
-                    "class": cn,
-                    "id": node_id,
-                    "data": data,
-                    "class_key": f"{int(repo.id)}:{cn}",
-                    "is_custom_process": False,
-                    "_created_at": n.get("_created_at") or "",
-                    "is_projection": False,
-                    "projection_type": "",
-                    "display_image_html": display_image_html,
-                    "tags": _normalize_node_tags(data),
-                    "table_values": tv,
-                    "use_standard_commands": bool(std_map.get((repo.id, cn), False)),
-                    "repo_uid": repo.config_uid,
-                    "dashboard_width": str(c.get("dashboard_width") or c.get("dashboardWidth") or "100"),
-                    "dashboard_top": bool(c.get("dashboard_top") or c.get("dashboardTop")),
-                })
+                    merged.append({
+                        "repo": repo.name,
+                        "repo_id": repo.id,
+                        "class": cn,
+                        "id": node_id,
+                        "data": data,
+                        "class_key": f"{int(repo.id)}:{cn}",
+                        "is_custom_process": False,
+                        "_created_at": n.get("_created_at") or "",
+                        "_section_storage_id": n.get("_section_storage_id") or str(node_id),
+                        "_section_sort_value": n.get("_section_sort_value"),
+                        "_section_rank": n.get("_section_rank"),
+                        "is_projection": False,
+                        "projection_type": "",
+                        "display_image_html": display_image_html,
+                        "tags": _normalize_node_tags(data),
+                        "table_values": tv,
+                        "use_standard_commands": bool(std_map.get((repo.id, cn), False)),
+                        "repo_uid": repo.config_uid,
+                        "dashboard_width": str(c.get("dashboard_width") or c.get("dashboardWidth") or "100"),
+                        "dashboard_top": bool(c.get("dashboard_top") or c.get("dashboardTop")),
+                    })
 
-                if "_sort_string_desc" in data:
-                    any_desc = True
+                    if "_sort_string_desc" in data:
+                        any_desc = True
+
+            except (ValueError, RuntimeError, sqlite3.Error) as exc:
+                return jsonify({"ok": False, "error": str(exc)}), 409
 
     # Account-level client extensions use RawNode for document transport and
     # server-side metadata for sections/classes. They are merged into the same
@@ -14890,6 +15683,10 @@ def api_section_data():
             ext_items, ext_classes_ui, ext_tags = _client_extension_items_for_section(
                 section_code, extension_state, repos, q=q, tag_filter=tag_filter
             )
+            if ext_items:
+                if sort_target:
+                    return jsonify({"ok": False, "error": "This column cannot be sorted with extension nodes"}), 409
+                sortable_dates = {}
             merged.extend(ext_items)
             known_class_keys = {(bool(x.get("is_extension")), str(x.get("class") or "")) for x in classes_ui}
             for row in ext_classes_ui:
@@ -14962,7 +15759,33 @@ def api_section_data():
         index_name and index_value not in (None, "") and selected_filter_kind in ranked_filter_kinds
     )
 
-    if is_dashboard:
+    section_page = {"enabled": False, "has_more": False, "next_cursor": None}
+    if paging_rebuild_index:
+        section_page["rebuild_index"] = paging_rebuild_index
+    if section_paging:
+        def section_order_key(it):
+            return (
+                (f"{int(it.get('_section_rank')):012d}" if it.get("_section_rank") is not None else "999999999999") if ranked_page else
+                (str(it.get("_section_sort_value") or "") if sort_target[(it.get("repo_id"), it.get("class"))][0] == "string" else
+                 ((_nodes_mod._ordered_index.numeric_key if sort_target[(it.get("repo_id"), it.get("class"))][0] == "number" else _nodes_mod._ordered_index.date_key)
+                  (_nodes_mod._ordered_index.field_value(it.get("data") or {}, sort_target[(it.get("repo_id"), it.get("class"))][2])) or "")) if sort_target else
+                _nodes_mod._ordered_index.creation_key({"_data": it.get("data") or {}, "_created_at": it.get("_created_at")}),
+                str(it.get("repo_uid") or ""), str(it.get("repo_id") or ""),
+                str(it.get("class") or ""), str(it.get("_section_storage_id") or it.get("id") or ""),
+            )
+        merged = [it for it in merged if f"{int(it.get('repo_id') or 0)}:{it.get('class') or ''}" not in hidden_classes]
+        descending = False if ranked_page else (not sort_target or sort_direction == "desc")
+        if page_boundary is not None:
+            merged = [it for it in merged if (section_order_key(it) < page_boundary if descending else section_order_key(it) > page_boundary)]
+        merged.sort(key=section_order_key, reverse=descending)
+        has_more = len(merged) > section_page_size
+        merged = merged[:section_page_size]
+        next_cursor = json.dumps(["section-created-v1", str(section_code), section_config_uid, tag_filter, hidden_signature, filter_signature, sort_signature, q] + list(section_order_key(merged[-1])), separators=(",", ":")) if merged and has_more else None
+        section_page = {"enabled": True, "has_more": has_more, "next_cursor": next_cursor, "search_scan": bool(q) and not ranked_page, "ranked_search": ranked_page,
+                        "semantic_limit": semantic_ranked_page}
+        if sort_rebuild_index:
+            section_page["sort_rebuild_index"] = sort_rebuild_index
+    elif is_dashboard:
         merged.sort(key=lambda it: (0 if bool(it.get("dashboard_top")) else 1, sort_key(it)))
     elif not ranked_search_active:
         if any("_sort_string" in (it.get("data") or {}) or "_sort_string_desc" in (it.get("data") or {}) for it in merged):
@@ -14972,6 +15795,11 @@ def api_section_data():
                 _nodes_mod._ordered_index.creation_key({"_data": it.get("data") or {}, "_created_at": it.get("_created_at")}),
                 str(it.get("repo_uid") or ""), str(it.get("class") or ""), str(it.get("id") or "")
             ), reverse=True)
+
+    for it in merged:
+        it.pop("_section_storage_id", None)
+        it.pop("_section_sort_value", None)
+        it.pop("_section_rank", None)
 
     return jsonify(_client_section_json_safe({
         "ok": True,
@@ -14990,6 +15818,9 @@ def api_section_data():
             "is_extension_section": bool(section_is_extension),
             "allow_client_extensions": bool(section_allow_extensions),
             "section_form_url": section_form_url,
+            "web_list_view": default_list_view,
+            "page": section_page,
+            "sort_headers": list(sortable_dates),
         }
     }))
 
@@ -19763,6 +20594,49 @@ def api_class_event_web():
         }), 200
 
 
+def _client_local_picker_pages(repo, class_name, q, parsed, limit, cursor, result_items, state, descending=True):
+    """Stream local picker candidates, advancing past denied/filtered rows.
+
+    At most the number of still-needed records is fetched in each batch, so
+    the returned cursor never skips an unconsumed row after filtering.
+    """
+    actor = _ngenie_effective_user()
+    if actor is not None and not _client_user_can_access_class(repo.config_uid, class_name, user=actor):
+        return
+    if q:
+        try:
+            offset = int(cursor or 0)
+        except (TypeError, ValueError):
+            raise ValueError("Invalid search page cursor")
+        if offset < 0:
+            raise ValueError("Invalid search page cursor")
+    else:
+        offset = 0
+    next_cursor = cursor or None
+    while len(result_items) < limit:
+        batch_size = limit - len(result_items)
+        with _nodes_config_context(repo.config_uid, parsed):
+            if q:
+                candidates = _nodes_storage_page(repo.config_uid, class_name, offset=offset, limit=batch_size + 1, q=q)
+                has_more = len(candidates) > batch_size
+                rows = candidates[:batch_size]
+                offset += len(rows)
+                next_cursor = str(offset) if has_more else None
+            else:
+                path = os.path.join("node_storage", f"{class_name}_{repo.config_uid}.sqlite")
+                order = os.path.join("node_storage", f"{class_name}_{repo.config_uid}__creation_order.sqlite")
+                page = _nodes_mod._ordered_index.creation_page(order, path, limit=batch_size, cursor=next_cursor, descending=descending)
+                rows = page["items"]
+                has_more = bool(page["has_more"])
+                next_cursor = page["next_cursor"]
+        state.update(has_more=has_more, next_cursor=next_cursor)
+        permitted = _client_filter_nodes_for_acl(repo.config_uid, class_name, rows, user=actor) if actor is not None else rows
+        for row in permitted:
+            yield row
+        if not has_more:
+            break
+
+
 @client_bp.route("/api/class_nodes")
 @login_required
 def api_class_nodes():
@@ -19865,6 +20739,14 @@ def api_class_nodes():
     if not repos:
         return jsonify({"ok": False, "error": "repo not found"}), 404
 
+    paging_requested = request.args.get("paging") == "1" and len(repos) == 1
+    picker_order = str(request.args.get("order") or "desc").lower()
+    if paging_requested and picker_order not in ("asc", "desc"):
+        return jsonify({"ok": False, "error": "Invalid picker order"}), 400
+    if paging_requested:
+        limit = max(1, min(limit, 200))
+    cursor = request.args.get("cursor") or None
+    page_state = {"has_more": False, "next_cursor": None, "order_supported": False}
     items = []
     seen = set()
     for repo in repos:
@@ -19872,10 +20754,19 @@ def api_class_nodes():
         class_meta = ((parsed_cfg or {}).get("classes") or {}).get(class_name) or {}
         hierarchy_enabled = bool(class_meta.get("hierarchy_enabled"))
         fetch_limit = max(limit, 1000) if hierarchy_enabled and hierarchy_mode in {"groups", "leaves"} else limit
-        try:
-            nodes = _fetch_nodes_for_class(repo, config_uid=repo.config_uid, class_name=class_name, q=q, limit=fetch_limit) or []
-        except Exception:
-            nodes = []
+        base_url = (repo.base_url or "").strip().rstrip("/")
+        current_url = (request.host_url or "").rstrip("/")
+        storage_path = os.path.join("node_storage", f"{class_name}_{repo.config_uid}.sqlite")
+        local_paging = paging_requested and (os.path.exists(storage_path) or not base_url or base_url == current_url)
+        if local_paging:
+            page_state["order_supported"] = not bool(q)
+            nodes = _client_local_picker_pages(repo, class_name, q, parsed_cfg, limit, cursor, items, page_state,
+                                               descending=picker_order == "desc")
+        else:
+            try:
+                nodes = _fetch_nodes_for_class(repo, config_uid=repo.config_uid, class_name=class_name, q=q, limit=fetch_limit) or []
+            except Exception:
+                nodes = []
 
         hierarchy_node_class = None
         hierarchy_view_cache = {}
@@ -19962,7 +20853,7 @@ def api_class_nodes():
             cover_html = ""
             if not hierarchy_enabled or hierarchy_mode not in {"groups", "leaves"}:
                 try:
-                    cover_html = _node_cover_html(repo, class_name, str(nid), mode="table")
+                    cover_html = _node_cover_html(repo, class_name, str(nid), mode="table", data=data, parsed=parsed_cfg)
                 except Exception:
                     cover_html = ""
             items.append({
@@ -19976,9 +20867,9 @@ def api_class_nodes():
                 "repo_uid": repo.config_uid,
             })
             if len(items) >= limit:
-                return jsonify({"ok": True, "items": items})
+                return jsonify({"ok": True, "items": items, **page_state})
 
-    return jsonify({"ok": True, "items": items})
+    return jsonify({"ok": True, "items": items, **page_state})
 
 @client_bp.route("/api/dataset_items")
 @login_required

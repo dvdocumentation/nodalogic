@@ -4919,6 +4919,7 @@ def export_config(uid):
                 'hide_web_client': bool(getattr(s, 'hide_web_client', False)),
                 'allow_client_extensions': getattr(s, 'allow_client_extensions', True) is not False,
                 'mobile_form_node': getattr(s, 'mobile_form_node', '') or '',
+                'web_list_view': getattr(s, 'web_list_view', 'grid') or 'grid',
                 'web_form_node': getattr(s, 'web_form_node', '') or ''
             } for s in config.sections
         ],
@@ -5320,6 +5321,7 @@ def import_config_new():
                 allow_client_extensions=bool(section_data.get('allow_client_extensions', section_data.get('allowClientExtensions', True))),
                 mobile_form_node=str(section_data.get('mobile_form_node') or section_data.get('mobileFormNode') or ''),
                 web_form_node=str(section_data.get('web_form_node') or section_data.get('webFormNode') or ''),
+                web_list_view='table' if section_data.get('web_list_view', section_data.get('webListView')) == 'table' else 'grid',
                 config_id=config_to_use.id
             )
             db.session.add(new_section)
@@ -5734,6 +5736,7 @@ def apply_full_config_from_json(config, data):
             allow_client_extensions=bool(section_data.get('allow_client_extensions', section_data.get('allowClientExtensions', True))),
             mobile_form_node=str(section_data.get('mobile_form_node') or section_data.get('mobileFormNode') or ''),
             web_form_node=str(section_data.get('web_form_node') or section_data.get('webFormNode') or ''),
+            web_list_view='table' if section_data.get('web_list_view', section_data.get('webListView')) == 'table' else 'grid',
             config_id=config.id
         )
         db.session.add(new_section)
@@ -10439,6 +10442,7 @@ def get_section_json():
         'hide_web_client': bool(getattr(section, 'hide_web_client', False)),
         'allow_client_extensions': getattr(section, 'allow_client_extensions', True) is not False,
         'mobile_form_node': getattr(section, 'mobile_form_node', '') or '',
+        'web_list_view': getattr(section, 'web_list_view', 'grid') or 'grid',
         'web_form_node': getattr(section, 'web_form_node', '') or ''
     })
 
@@ -10540,6 +10544,7 @@ def add_section(config_uid):
             allow_client_extensions=allow_client_extensions,
             mobile_form_node=mobile_form_node,
             web_form_node=web_form_node,
+            web_list_view="table" if request.form.get("web_list_view") == "table" else "grid",
             config_id=config.id
         )
         db.session.add(new_section)
@@ -10579,6 +10584,7 @@ def update_section(section_id):
     section.allow_client_extensions = 'allow_client_extensions' in request.form
     section.mobile_form_node = (request.form.get('mobile_form_node') or '').strip()
     section.web_form_node = (request.form.get('web_form_node') or '').strip()
+    section.web_list_view = 'table' if request.form.get('web_list_view') == 'table' else 'grid'
     section.config.last_modified = datetime.now(timezone.utc)
     db.session.commit()
     
