@@ -1,0 +1,30 @@
+{% extends 'base.html' %}
+{% macro settings(r) %}
+<div class="row g-2 align-items-end">
+<div class="col-md-4"><label class="form-label">Имя устройства</label><input name="name" class="form-control" required maxlength="120" value="{{ r.name or '' }}"></div>
+<div class="col-md-2"><label class="form-label">С</label><input type="time" name="start" class="form-control" required value="{{ r.start or '08:00' }}"></div>
+<div class="col-md-2"><label class="form-label">До</label><input type="time" name="end" class="form-control" required value="{{ r.end or '18:00' }}"></div>
+<div class="col-md-4"><label class="form-label">Часовой пояс (IANA)</label><input name="zone" class="form-control" required value="{{ r.zone or 'Europe/Moscow' }}"></div>
+<div class="col-md-4"><label class="form-label">Интервал, сек.</label><input type="number" min="60" max="86400" name="interval_s" class="form-control" required value="{{ r.interval_s or 900 }}"></div>
+<div class="col-md-4"><label class="form-label">Ожидание GPS, сек.</label><input type="number" min="5" max="120" name="timeout_s" class="form-control" required value="{{ r.timeout_s or 120 }}"></div>
+<div class="col-md-4"><label class="form-label">Целевая точность, м</label><input type="number" min="1" max="1000" step="1" name="accuracy" class="form-control" required value="{{ r.accuracy or 20 }}"></div>
+<div class="col-12">{% for day in ['Пн','Вт','Ср','Чт','Пт','Сб','Вс'] %}<label class="me-3"><input type="checkbox" name="days" value="{{ loop.index }}" {% if (loop.index|string) in (r.days or '1,2,3,4,5').split(',') %}checked{% endif %}> {{ day }}</label>{% endfor %}</div>
+<div class="col-12"><label><input type="checkbox" name="enabled" {% if r.enabled %}checked{% endif %}> Разрешить запись геопозиции</label></div>
+</div>
+{% endmacro %}
+{% block title %}Трекеры · NodaLogic{% endblock %}
+{% block content %}
+<div class="container pb-5" style="max-width:1000px">
+<h2>Трекеры</h2><p class="text-muted">Устройства, расписания и маршрутизация событий. Данные попадают непосредственно в выбранный класс конфигурации.</p>
+<div class="mb-3"><a class="btn btn-primary" href="{{ url_for('trackers.tracker_map') }}">Карта и история маршрутов</a> <a class="btn btn-outline-secondary" href="{{ url_for('trackers.tracker_map', diagnostic=1) }}" target="_blank" rel="noopener">Проверить карту (3 тестовые точки)</a></div>
+{% if error %}<div class="alert alert-danger">{{ error }}</div>{% endif %}
+{% if qr %}<div class="card p-3 mb-3 text-center"><h5>QR привязки</h5><p>Действует 10 минут. Отсканируйте в NodaLogic Tracker. Не пересылайте код другим лицам.</p>{% if api_url %}<p class="small text-break">API: {{ api_url }} · <a href="{{ api_url }}/health" target="_blank" rel="noopener">Проверить API</a></p>{% endif %}<img width="320" style="max-width:100%;margin:auto" alt="QR привязки" src="data:image/png;base64,{{ qr }}"><a href="{{ url_for('trackers.page') }}">Закрыть QR</a></div>{% endif %}
+<div class="card p-3 mb-4"><h5>Новое устройство</h5><form method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="create">
+<div class="row g-2 mb-3"><div class="col-md-7"><label>Куда записывать события</label><select class="form-select" name="target" required><option value="">Выберите конфигурацию / класс</option>{% for t in targets %}<option value="{{ t.value }}">{{ t.label }}</option>{% endfor %}</select></div><div class="col-md-5"><label>Пользователь (инженер)</label><select class="form-select" name="engineer" required>{% for u in users %}<option value="{{ u.id }}">{{ u.config_display_name or u.email }}</option>{% endfor %}</select></div></div>
+{{ settings({}) }}<button class="btn btn-primary mt-3">Добавить устройство</button></form></div>
+{% for r in rows %}<div class="card p-3 mb-3"><div class="d-flex justify-content-between"><h5>{{ r.name }}</h5><span class="text-muted">{{ 'Привязан' if r.android_id else 'Не привязан' }} · {{ 'Включён' if r.enabled else 'Выключен' }}</span></div>
+<p class="small text-muted mb-1">{{ r.config_uid }} / {{ r.class_name }} · {% for u in users if u.id==r.engineer %}{{ u.config_display_name or u.email }}{% endfor %}</p>
+<p class="small">Android ID: {{ r.android_id or '—' }} · Связь (UTC): {{ r.last_seen_text }} · Последний приём: {{ r.last_event or '—' }} · Очередь (последний опрос): {{ r.pending }}</p>
+<form method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ r.id }}"><input type="hidden" name="action" value="save">{{ settings(r) }}<button class="btn btn-primary mt-3">Сохранить</button></form>
+<div class="d-flex gap-2 mt-3">{% if not r.android_id %}<form method="post"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ r.id }}"><button class="btn btn-outline-primary" name="action" value="pair">QR привязки</button></form>{% else %}<form method="post" onsubmit="return confirm('Отозвать ключ? Сначала выгрузите очередь старого устройства. Неотправленные данные останутся на нём.')"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ r.id }}"><button class="btn btn-outline-danger" name="action" value="revoke">Отозвать привязку</button></form>{% endif %}<form method="post" onsubmit="return confirm('Удалить трекер из базы? Настройки и ключи будут удалены. Ранее записанные события сохранятся.')"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ r.id }}"><button class="btn btn-danger" name="action" value="delete">Удалить трекер</button></form></div></div>{% else %}<p>Нет устройств.</p>{% endfor %}
+</div>{% endblock %}

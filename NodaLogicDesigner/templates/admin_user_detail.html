@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_system_user_id.html" import system_user_id_value with context %}
 
 {% block content %}
 <div class="container mt-4">
@@ -15,7 +16,10 @@
                     <h5 class="mb-0">{{ _('Summary') }}</h5>
                 </div>
                 <div class="card-body">
-                    <p><strong>ID:</strong> {{ user.id }}</p>
+                    <div class="mb-3">
+                        <strong>ID:</strong> {{ user.id }}
+                        {{ system_user_id_value(system_user_id) }}
+                    </div>
                     <p><strong>Email:</strong> {{ user.email }}</p>
                     <p><strong>{{ _('Name ') }}</strong> {{ user.config_display_name or 'None' }}</p>
                     <p><strong>{{ _('Status') }}:</strong> 
@@ -152,4 +156,7 @@
         </div>
     </div>
 </div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='system_user_id.js') }}"></script>
 {% endblock %}

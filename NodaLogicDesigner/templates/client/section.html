@@ -9,11 +9,14 @@
 {% endif %}
 
 <div class="row">
+  {% if not workspace_embedded %}
   <div class="col-12 col-xl-3 mb-3">
     <div class="nl-menu-card">
+      {% if client_extensions_enabled %}
       <div class="d-flex align-items-center justify-content-end px-3 py-2 nl-menu-card-tools">
         <button id="btnAddExtensionSection" class="btn btn-sm btn-outline-success" type="button" title="{{ _('Add section') }}" aria-label="{{ _('Add section') }}"><i class="bi bi-plus-lg"></i></button>
       </div>
+      {% endif %}
       <nav class="nl-menu-body">
         {% set home_active = section_code == '__dashboard__' %}
         <a class="nl-menu-link nl-menu-pinned {% if home_active %}active{% endif %}" href="{{ url_for('client.home') }}"><span><i class="bi bi-house-fill me-2"></i>{{ _('Home') }}</span></a>
@@ -27,18 +30,18 @@
             {% set scfg = config_uid if config_uid is not none else (s.configurations[0].uid if s.configurations else '') %}
             {% set child_id = prefix ~ '-' ~ loop.index %}
             {% set is_current = s.code == section_code and scfg == section_config_uid %}
-            <div class="d-flex align-items-center">
-              <a class="nl-menu-link flex-grow-1 {% if is_current %}active{% endif %}"
-                 {% if s.code.startswith('ext_section_') %}data-nl-ext-section="{{ s.code|e }}"{% endif %}
-                 {% if s.children %}data-nl-subsections="{{ child_id }}"{% endif %}
-                 href="{{ url_for('client.section_view', section_code=scode, config_uid=scfg) }}"><span class="text-truncate">{{ s.name }}</span></a>
-              {% if s.children %}
-                <button type="button" class="btn btn-sm{% if not is_current %} collapsed{% endif %}" data-bs-toggle="collapse" data-bs-target="#{{ child_id }}"
-                        aria-expanded="{{ 'true' if is_current else 'false' }}" aria-controls="{{ child_id }}" aria-label="{{ s.name }}"><i class="bi bi-chevron-down"></i></button>
-              {% endif %}
-            </div>
             {% if s.children %}
+              <button type="button" class="nl-menu-link w-100 justify-content-between gap-2 border-0{% if is_current %} active{% else %} collapsed{% endif %}"
+                      {% if s.code.startswith('ext_section_') %}data-nl-ext-section="{{ s.code|e }}"{% endif %}
+                      data-bs-toggle="collapse" data-bs-target="#{{ child_id }}"
+                      aria-expanded="{{ 'true' if is_current else 'false' }}" aria-controls="{{ child_id }}">
+                <span class="text-truncate">{{ s.name }}</span><i class="bi bi-chevron-down flex-shrink-0" aria-hidden="true"></i>
+              </button>
               <div id="{{ child_id }}" class="collapse ps-3{% if is_current %} show{% endif %}">{{ section_links(s.children, child_id, config_uid) }}</div>
+            {% else %}
+              <a class="nl-menu-link {% if is_current %}active{% endif %}"
+                 {% if s.code.startswith('ext_section_') %}data-nl-ext-section="{{ s.code|e }}"{% endif %}
+                 href="{{ url_for('client.section_view', section_code=scode, config_uid=scfg) }}"><span class="text-truncate">{{ s.name }}</span></a>
             {% endif %}
           {% endfor %}
         {% endmacro %}
@@ -102,8 +105,9 @@
     if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',restore,{once:true});else restore();
   })();
   </script>
+  {% endif %}
 
-  <div class="col-12 col-xl-9">
+  <div class="{{ 'col-12' if workspace_embedded else 'col-12 col-xl-9' }}">
     {% if section_code == '__dashboard__' %}
     <div class="d-flex gap-2 flex-wrap align-items-center mb-3 section-toolbar dashboard-toolbar">
       <button id="btnRefresh" class="btn btn-outline-primary btn-sm" type="button">{{_('Refresh')}}</button>
@@ -123,8 +127,10 @@
     {% else %}
     <div class="d-flex gap-2 flex-nowrap align-items-center mb-3 section-toolbar">
       <button id="btnRefresh" class="btn btn-outline-primary btn-sm" type="button">{{_('Refresh')}}</button>
+      {% if client_extensions_enabled %}
       <button id="btnExtImportNraw" class="btn btn-outline-success btn-sm" type="button" title="Open .nraw">{{ _('Open') }} .nraw</button>
       <input id="extImportNrawFile" type="file" accept=".nraw,application/vnd.nodalogic.nraw+json" hidden>
+      {% endif %}
       <button id="btnSaveSoloSel" class="btn btn-outline-primary btn-sm" type="button">{{_('Save to Solo')}}</button>
 
       <label class="form-check-label mb-0 text-nowrap">
@@ -208,6 +214,7 @@
   .nl-config-version{flex:0 0 auto;margin-left:.55rem;color:#8b95a7;font-size:.7rem;font-weight:400;}
   .nl-menu-accordion .accordion-button::after{width:.85rem;height:.85rem;background-size:.85rem;}
   .nl-menu-link{display:flex;align-items:center;min-height:36px;padding:7px 10px 7px 14px;margin:2px 0;border-radius:8px;color:#475569;text-decoration:none;font-size:.88rem;}
+  button.nl-menu-link{background:transparent;}
   .nl-menu-link:hover{background:#f1f5f9;color:#1e40af;}
   .nl-menu-link.active{background:#e8efff;color:#1d4ed8;font-weight:600;box-shadow:inset 3px 0 #3b67d9;}
   .nl-menu-link > span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
@@ -302,6 +309,8 @@ const sectionCode = {{ section_code | tojson }};
 const sectionConfigUid = {{ section_config_uid | tojson }};
 const isDashboard = sectionCode === "__dashboard__";
 const autoSeconds = {{ auto_refresh | tojson }};
+let sectionInitialData = {{ section_initial_data|default(none)|tojson }};
+const sectionInitialHidden = {{ section_initial_hidden|default('[]')|tojson }};
 
 const apiSection    = {{ url_for('client.api_section_data')|tojson }};
 const apiCreate     = {{ url_for('client.api_node_create')|tojson }};
@@ -1053,7 +1062,7 @@ function wireDashboardDrag(root){
 
 
 function itemIsDeletable(it) {
-  return !!(it && !it.is_custom_process && (!it.is_raw_node || (it.is_extension_managed && (it.raw_node_id || it.id))));
+  return !!(it && !it.is_custom_process && !it.system_user_source && (!it.is_raw_node || (it.is_extension_managed && (it.raw_node_id || it.id))));
 }
 
 function itemFormUrl(it) {
@@ -1075,26 +1084,26 @@ function itemWinName(it){
   if (it && it.is_raw_node) return rawNodeWinName(it.raw_node_id || it.id || '');
   return nodeWinName(it.repo_id, it.class, it.id);
 }
-function openNodeForm(repo_id, class_name, node_id){
+function openNodeForm(repo_id, class_name, node_id, title){
   const url = nodeFormUrl(repo_id, class_name, node_id);
   const name = nodeWinName(repo_id, class_name, node_id);
 
-  const w = typeof window.nlOpenWindow === 'function' ? window.nlOpenWindow(url, name) : window.open(url, name);
+  const w = typeof window.nlOpenWindow === 'function' ? window.nlOpenWindow(url, name, undefined, title) : window.open(url, name);
   if (w) { try { w.focus(); } catch(_){} }
   else if (url) window.location.assign(url);
   return false;
 }
-function openRawNodeForm(raw_node_id){
+function openRawNodeForm(raw_node_id, title){
   const url = rawNodeFormUrl(raw_node_id);
   const name = rawNodeWinName(raw_node_id);
-  const w = typeof window.nlOpenWindow === 'function' ? window.nlOpenWindow(url, name) : window.open(url, name);
+  const w = typeof window.nlOpenWindow === 'function' ? window.nlOpenWindow(url, name, undefined, title) : window.open(url, name);
   if (w) { try { w.focus(); } catch(_){} }
   else if (url) window.location.assign(url);
   return false;
 }
 function openItemForm(it){
-  if (it && it.is_raw_node) return openRawNodeForm(it.raw_node_id || it.id || '');
-  if (it) return openNodeForm(it.repo_id, it.class, it.id);
+  if (it && it.is_raw_node) return openRawNodeForm(it.raw_node_id || it.id || '', it.workspace_tab_title);
+  if (it) return openNodeForm(it.repo_id, it.class, it.id, it.workspace_tab_title);
   return false;
 }
 
@@ -1529,7 +1538,7 @@ function render(items, meta, rememberPayload = true) {
     // and client-added documents. User-created sections always report this as
     // true from the server. Ordinary configured-class "New" commands are not
     // extension functionality and therefore remain available.
-    const addBtn = (c.use_standard_commands && (classType === 'data_node' || classType === 'resource_specification'))
+    const addBtn = (c.use_standard_commands && !c.system_user_source && (classType === 'data_node' || classType === 'resource_specification'))
       ? (c.is_extension
           ? (sectionAllowsClientExtensions
               ? `<button class="btn btn-sm btn-success" data-act="add-extension" data-class="${escapeHtml(c.class)}">${newText} ${escapeHtml(c.display_name || c.class)}</button>`
@@ -1801,9 +1810,9 @@ if (bulkBtn) bulkBtn.onclick = async () => {
 
       return `
         <tr class="nl-table-node-row ${it.is_custom_process ? 'table-warning' : ''}"${rowStyle}
-            data-open-url="${escapeHtml(openUrl)}" data-open-target="${escapeHtml(openTarget)}" tabindex="0">
+            data-open-url="${escapeHtml(openUrl)}" data-open-target="${escapeHtml(openTarget)}" data-nl-tab-title="${escapeHtml(it.workspace_tab_title || it.id)}" tabindex="0">
           <td><input class="chkRow" type="checkbox" data-key="${escapeHtml(key)}" ${checked}></td>
-          ${cols.map((c, idx) => `<td>${idx === 0 ? `<a href="${escapeHtml(openUrl)}" target="${escapeHtml(openTarget)}">${c}</a>` : c}</td>`).join("")}
+          ${cols.map((c, idx) => `<td>${idx === 0 ? `<a href="${escapeHtml(openUrl)}" target="${escapeHtml(openTarget)}" data-nl-tab-title="${escapeHtml(it.workspace_tab_title || it.id)}">${c}</a>` : c}</td>`).join("")}
           <td>${renderTableTags(it.tags)}</td>
         </tr>
       `;
@@ -1835,7 +1844,7 @@ if (bulkBtn) bulkBtn.onclick = async () => {
         const url = row.getAttribute("data-open-url") || "";
         const target = row.getAttribute("data-open-target") || "_blank";
         if (!url) return;
-        const w = typeof window.nlOpenWindow === 'function' ? window.nlOpenWindow(url, target) : window.open(url, target);
+        const w = typeof window.nlOpenWindow === 'function' ? window.nlOpenWindow(url, target, undefined, row.dataset.nlTabTitle) : window.open(url, target);
         if (w) { try { w.focus(); } catch(_){} }
         else window.location.assign(url);
       };
@@ -1887,7 +1896,7 @@ if (bulkBtn) bulkBtn.onclick = async () => {
         return `
           <div class="${colClass} ${isDashboard ? 'dashboard-card-wrap' : ''}"${dashAttrs}>
             <div class="card h-100 overflow-hidden ${extra} node-card"${cardStyle}
-                 data-url="${escapeHtml(itemFormUrl(it))}" data-win="${escapeHtml(itemWinName(it))}"
+                 data-url="${escapeHtml(itemFormUrl(it))}" data-win="${escapeHtml(itemWinName(it))}" data-nl-tab-title="${escapeHtml(it.workspace_tab_title || it.id)}"
                  data-repo="${it.repo_id}" data-class="${escapeHtml(it.class)}" data-node="${escapeHtml(it.id)}" data-raw-node="${escapeHtml(it.raw_node_id || '')}">
               <div class="card-body ${isVirtualBanner ? 'p-0' : 'p-2'}">
                 ${top}
@@ -1902,12 +1911,12 @@ if (bulkBtn) bulkBtn.onclick = async () => {
       return `
         <div class="${colClass} ${isDashboard ? 'dashboard-card-wrap' : ''}"${dashAttrs}>
           <div class="card h-100 ${extra} node-card"${cardStyle}
-               data-url="${escapeHtml(itemFormUrl(it))}" data-win="${escapeHtml(itemWinName(it))}"
+               data-url="${escapeHtml(itemFormUrl(it))}" data-win="${escapeHtml(itemWinName(it))}" data-nl-tab-title="${escapeHtml(it.workspace_tab_title || it.id)}"
                data-repo="${it.repo_id}" data-class="${escapeHtml(it.class)}" data-node="${escapeHtml(it.id)}" data-raw-node="${escapeHtml(it.raw_node_id || '')}">
             <div class="card-body">
               ${top}
               <div class="fw-semibold mb-2">
-                <a href="${escapeHtml(itemFormUrl(it))}" target="${escapeHtml(itemWinName(it))}">${escapeHtml(it.id || "")}</a>
+                <a href="${escapeHtml(itemFormUrl(it))}" target="${escapeHtml(itemWinName(it))}" data-nl-tab-title="${escapeHtml(it.workspace_tab_title || it.id)}">${escapeHtml(it.id || "")}</a>
               </div>
               ${previewData(it.data || {})}
               
@@ -2087,8 +2096,18 @@ async function loadSection() {
     if (f.index_value) url.searchParams.set("index_value", f.index_value);
     if (f.tag) url.searchParams.set("tag", f.tag);
 
-    const r = await fetch(url.toString(), {method:"GET"});
-    const j = await r.json();
+    let j;
+    if (typeof sectionInitialData !== 'undefined' && sectionInitialData && !q && !f.index_filters && !f.index_name && !f.tag && !requestedCursor && !requestedSortHeader && !requestedMode && JSON.stringify(hiddenClasses) === sectionInitialHidden) {
+      j = sectionInitialData;
+      sectionInitialData = null;
+      if (document.readyState === 'loading') {
+        await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, {once:true}));
+      }
+    } else {
+      if (typeof sectionInitialData !== 'undefined') sectionInitialData = null;
+      const r = await fetch(url.toString(), {method:"GET"});
+      j = await r.json();
+    }
     if (!j.ok) throw new Error(j.error || "load failed");
     if (j.redirect_url) {
       window.location.href = j.redirect_url;
@@ -2391,7 +2410,7 @@ function wireCardClicks() {
     if(!card||e.target.closest('button,a,input,select,textarea,label,.nl-map'))return;
     const url=card.dataset.url;
     const winName=card.dataset.win||'_blank';
-    if(url){const w=window.open(url,winName);if(w){try{w.focus()}catch(_){}}}
+    if(url){const w=typeof window.nlOpenWindow==='function'?window.nlOpenWindow(url,winName,undefined,card.dataset.nlTabTitle):window.open(url,winName);if(w){try{w.focus()}catch(_){}}}
   });
 }
 wireCardClicks();

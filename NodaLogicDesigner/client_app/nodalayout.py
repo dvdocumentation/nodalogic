@@ -23,7 +23,7 @@ NODALAYOUT_WEB_ELEMENT_TYPES = frozenset({
     "Text", "Picture", "Files", "Divider", "Separator", "VerticalDivider", "HTML", "Button", "Input", "TextInput", "Switch", "CheckBox",
     "Table", "Parameters", "NodeChildren", "Spinner", "Period", "ToggleButtons",
     "DatasetField", "DatasetInput", "DatasetLink", "DataSetLink",
-    "NodeInput", "NodeLink", "ExtensionPicture", "ExtensionGeoTag", "Reactive",
+    "NodeInput", "NodeLink", "ExtensionPicture", "ExtensionGeoTag", "ExtensionMapPoints", "Map", "Reactive",
     "VerticalLayout", "HorizontalLayout", "VerticalScroll", "HorizontalScroll", "Card",
     "Tabs", "Tab", "CodeFrame", "ImageSlider", "PictureGallery",
     "gauge", "pie", "bar", "line", "Gauge", "Pie", "Bar", "Line",
@@ -1317,6 +1317,10 @@ def render_nodalayout_html(
             raw_tpl = el.get("value")
             txt = _resolve_node_link_text(el, node_data, context)
             tpl = _tpl_attr("text", raw_tpl)
+            link_resolver = (context or {}).get("get_system_user_link")
+            href = link_resolver(_resolve_link_value(raw_tpl, node_data)) if link_resolver else ""
+            if href:
+                return f'<a class="nl-text nl-node-link"{style_attr}{tpl} href="{escape(href, quote=True)}">{escape(txt)}</a>'
             return f'<div class="nl-text nl-node-link"{style_attr}{tpl}>{escape(txt)}</div>'
 
         if t == "DataSetLink" or t == "DatasetLink":
@@ -1467,6 +1471,32 @@ def render_nodalayout_html(
             parts.append('<input type="file" multiple data-nl-files-input hidden /></div>')
             return "".join(parts)
 
+        if t in ("Map", "ExtensionMapPoints"):
+            fid = str(el.get("id") or "").strip()
+            points = _nl_value(el, node_data)
+            if points is None and fid:
+                points = node_data.get(fid)
+            if isinstance(points, str):
+                try:
+                    points = json.loads(points)
+                except (ValueError, TypeError):
+                    points = []
+            if not isinstance(points, list):
+                points = []
+            try:
+                height = max(120, min(1200, int(el.get("height") or 300)))
+            except (TypeError, ValueError):
+                height = 300
+            config = {'points': points, 'center': el.get('center'), 'zoom': el.get('zoom', 10)}
+            serialized = escape(json.dumps(config, ensure_ascii=False), quote=True)
+            edit = '1' if t == 'ExtensionMapPoints' else '0'
+            raw_value = el.get('value')
+            path = raw_value[1:] if isinstance(raw_value, str) and raw_value.startswith('@') else fid
+            return (f'<div class="nl-map" data-nl-map="1" data-nl-map-id="{escape(fid, quote=True)}" '
+                    f'data-nl-map-path="{escape(path, quote=True)}" '
+                    f'data-nl-map-edit="{edit}" data-nl-map-config="{serialized}" '
+                    f'style="width:100%;height:{height}px" aria-label="Map"></div>')
+
         if t == "ExtensionTags":
             # One shared node-level _tags array; field id is layout-only.
             raw_tags = node_data.get("_tags") if isinstance(node_data, dict) else []
@@ -1516,7 +1546,7 @@ def render_nodalayout_html(
             cap = str(el.get("caption") or fid or "Image")
             img = (
                 f'<img class="nl-extension-picture-img" src="{escape(src)}" alt="{escape(cap)}" '
-                f'style="display:{"block" if src else "none"};max-width:100%;max-height:{h}px;object-fit:contain"/>'
+                f'style="display:{"block" if src else "none"};max-width:100%;max-height:{h}px;object-fit:{"cover" if _truthy(el.get("cover")) else "contain"}"/>'
             )
             empty = f'<span class="nl-extension-picture-empty" style="display:{"none" if src else "inline-flex"}">＋</span>'
             return (
@@ -1842,6 +1872,8 @@ def render_nodalayout_html(
                 f'<button class="nl-button nl-nodeinput-btn"{btn_style} type="button" '
                 f'data-nl-nodepick="1" data-nl-listener="{iid}"{inline_attr} '
                 f'data-nl-ds-kind="{ds_kind}" data-nl-ds="{ds_payload}" '
+                f'data-nl-index-name="{escape(str(el.get("index_name") or ""))}" '
+                f'data-nl-index-value="{escape(str(el.get("index_value") or ""))}" '
                 f'data-nl-groups-only="{1 if _truthy(el.get("groups_only", False)) else 0}">…</button>'
                 f'<button class="nl-button nl-nodeinput-clear"{btn_style} type="button" '
                 f'data-nl-clear="1" data-nl-clear-target="{iid}"{inline_attr}>×</button>'
@@ -1949,9 +1981,10 @@ def render_nodalayout_html(
                        ("year", "Этот год", "This year")]
             opts = "".join(f'<option value="{key}">{ui(ru, en)}</option>' for key, ru, en in options)
             return (f'<div class="nl-period"{style_attr}><span class="nl-period-caption">{escape(caption)}</span>'
-                    f'{period_input(start, "С" if is_ru else "From")}<span class="nl-period-separator">{ui("по", "to")}</span>'
+                    f'<div class="nl-period-controls">{period_input(start, "С" if is_ru else "From")}'
+                    f'<span class="nl-period-separator">{ui("по", "to")}</span>'
                     f'{period_input(end, "По" if is_ru else "To")}'
-                    f'<select class="nl-period-preset" aria-label="{ui("Выбрать период", "Choose period")}" title="{ui("Выбрать период", "Choose period")}">{opts}</select></div>')
+                    f'<select class="nl-period-preset" aria-label="{ui("Выбрать период", "Choose period")}" title="{ui("Выбрать период", "Choose period")}">{opts}</select></div></div>')
 
         if t == "ToggleButtons":
             sid = str(el.get("id") or "toggle").strip()
@@ -1988,6 +2021,16 @@ def render_nodalayout_html(
             ph = escape(caption_raw)
             iid = escape(str(el.get("id") or path))
             itype = str(el.get("input_type") or "").upper().strip()
+            if itype == "DATE":
+                # Android stores the ISO companion as <field>_d, including
+                # when the display field itself is empty or localized.
+                for candidate in (v, node_data.get(str(el.get("id") or "") + "_d"), node_data.get("_d" + str(el.get("id") or ""))):
+                    match = re.match(r'^\s*(\d{4}-\d{2}-\d{2})', str(candidate or ''))
+                    if match:
+                        v = match.group(1)
+                        break
+                else:
+                    v = ''
             events_attr = ' data-nl-events="1"' if el.get("events") else ""
             inline_field_attr = ' data-nl-inline-node-field="1"' if (context or {}).get("inline_node_row") else ""
 
@@ -3157,8 +3200,11 @@ DEFAULT_NL_CSS = """
 /* Input fields with labels */
 .nl-field{display:flex;gap:10px;max-width:100%;min-width:0; width:100%}
 .nl-field-row{flex-direction:row;align-items:center}
-.nl-period{display:flex;align-items:center;gap:3px;max-width:100%;overflow-x:auto;white-space:nowrap;min-width:0}
-.nl-period-caption{flex:none}.nl-period .nl-period-date{box-sizing:border-box;flex:0 0 105px;width:105px;min-width:105px;padding:0.48rem 3px;font-size:12px}.nl-period-separator{flex:none;color:#596579}
+.nl-period{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;max-width:100%;min-width:0}
+.nl-period-caption{max-width:100%;overflow-wrap:anywhere}
+.nl-period-controls{display:grid;grid-template-columns:minmax(0,105px) auto minmax(0,105px) 30px;align-items:center;gap:3px;max-width:100%;min-width:0}
+.nl-period .nl-period-date{box-sizing:border-box;width:100%;min-width:0;padding:0.48rem 3px;font-size:12px}
+.nl-period-separator{color:#596579}
 .nl-period-preset{flex:none;width:30px;min-width:30px;height:36px;border:1px solid #cbd5e1;border-radius:4px;background:#fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2324559a' d='M12 15.4l-6-6L7.4 8 12 12.6 16.6 8 18 9.4l-6 6Z'/%3E%3C/svg%3E") center / 18px 18px no-repeat;appearance:none;color:#24559a;cursor:pointer;font-size:0}
 .nl-period-preset option{font-size:14px;color:#17233a}
 .nl-toggle-field{display:flex;align-items:center;gap:8px;min-width:0}.nl-toggle-group{display:inline-flex;overflow-x:auto;max-width:100%}

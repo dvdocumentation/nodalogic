@@ -542,11 +542,12 @@
                                         <div class="col-md-3">
                                             <div class="mb-3">
                                                 <label for="newClassType" class="form-label">{{ _('Class type') }}</label>
-                                                <select class="form-select" id="newClassType" name="class_type">
+                                                <select class="form-select" id="newClassType" name="class_type" onchange="const field=document.getElementById('newClassName'); field.readOnly=this.value==='system_user'; if(field.readOnly) field.value='_User'; else if(field.value==='_User') field.value='';">
                                                     <option value="custom_process">{{ _('Custom process') }}</option>
                                                     <option value="projection">{{ _('Projection') }}</option>
                                                     <option value="print_form">{{ _('PrintForm') }}</option>
                                                     <option value="data_node">{{ _('Data node') }}</option>
+                                                    <option value="system_user">{{ _('System user') }}</option>
                                                     {% for type_id, type_label in resource_spec_types.items() %}
                                                     <option value="{{ type_id }}">{{ type_label }}</option>
                                                     {% endfor %}
@@ -601,7 +602,7 @@
                                               <span class="text-muted small">{{ _('Not specified') }}</span>
                                             {% endif %}
                                         </td>
-                                        <td>{{ _(class_obj.class_type or 'custom_process') }}</td>
+                                        <td>{{ _('System user') if class_obj.system_user_source else _(class_obj.class_type or 'custom_process') }}</td>
                                         <td>{{ class_obj.methods|length }}</td>
                                         <td style="white-space:nowrap;">
                                             <div class="d-inline-flex align-items-center gap-2 flex-nowrap">

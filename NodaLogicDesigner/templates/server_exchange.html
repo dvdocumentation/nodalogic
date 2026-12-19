@@ -1,0 +1,338 @@
+{% extends 'base.html' %}
+{% block title %}Серверный обмен · NodaLogic{% endblock %}
+{% block content %}
+{% macro peer_form(peer=none, editing=false, error='') %}
+<form method="post" class="row g-2 align-items-end mt-1">
+  <input type="hidden" name="action" value="peer">
+  <input type="hidden" name="intent" value="{{ 'edit' if editing else 'create' }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {% if error %}<div class="col-12"><div class="alert alert-danger mb-0" role="alert">{{ error }} {% if not editing %}Введите общий ключ снова.{% endif %}</div></div>{% endif %}
+  <label class="col-md-3">ID другого сервера
+    <input class="form-control" name="peer" value="{{ peer.id if peer else '' }}" required {% if editing %}readonly{% else %}pattern="[0-9a-f]{32}" title="32 символа с панели другого сервера"{% endif %}>
+  </label>
+  <label class="col-md-3">Название
+    <input class="form-control" name="label" value="{{ peer.label if peer else '' }}" maxlength="100">
+  </label>
+  <label class="col-md-3">Адрес
+    <input type="url" class="form-control" name="url" value="{{ peer.url if peer else '' }}" required placeholder="http://192.168.1.133:5000">
+  </label>
+  <label class="col-md-3">Общий ключ
+    <input type="password" class="form-control" name="secret" autocomplete="new-password" {% if not editing %}required{% else %}placeholder="Оставьте пустым, чтобы сохранить ключ"{% endif %}>
+  </label>
+  <div class="col-12 d-flex align-items-center gap-3">
+    <label><input type="checkbox" name="enabled" {% if not peer or peer.enabled %}checked{% endif %}> Обмен включён</label>
+    <button class="btn btn-primary">{{ 'Сохранить сервер' if editing else 'Добавить сервер' }}</button>
+  </div>
+  <p class="col-12 small text-muted mb-0">Включённое подключение принимает подписанные сообщения от этого сервера. Каждый сервер настраивает только свои правила отправки.</p>
+</form>
+{% endmacro %}
+
+{% macro rule_form(rule=none, editing=false, error='') %}
+<form method="post" data-rule class="row g-2 mt-1">
+  <input type="hidden" name="action" value="rule">
+  <input type="hidden" name="intent" value="{{ 'edit' if editing else 'create' }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="rules" value="{{ rule.rules if rule else '[]' }}">
+  {% if error %}<div class="col-12"><div class="alert alert-danger mb-0" role="alert">{{ error }}</div></div>{% endif %}
+  <label class="col-md-4">Другой сервер
+    {% if editing %}
+    <input class="form-control" name="peer" value="{{ rule.peer }}" readonly>
+    {% else %}
+    <select name="peer" class="form-select" required>
+      <option value="">Выберите сервер</option>
+      {% for peer in peers %}<option value="{{ peer.id }}" {% if (rule and rule.peer == peer.id) or (not rule and (selected_peer == peer.id or peers|length == 1)) %}selected{% endif %}>{{ peer.label or peer.id }}</option>{% endfor %}
+    </select>
+    {% endif %}
+  </label>
+  <label class="col-md-4">Конфигурация на этом сервере
+    {% if editing or not configurations %}
+    <input class="form-control" name="cfg" value="{{ rule.cfg if rule else '' }}" required {% if editing %}readonly{% endif %}>
+    {% else %}
+    <select name="cfg" class="form-select" required data-config-picker>
+      <option value="">Выберите конфигурацию</option>
+      {% for config in configurations %}<option value="{{ config.uid }}" {% if rule and rule.cfg == config.uid %}selected{% endif %}>{{ config.name }} ({{ config.uid }})</option>{% endfor %}
+    </select>
+    {% endif %}
+  </label>
+  <label class="col-md-4">Класс узлов
+    {% if editing or not configurations %}
+    <input class="form-control" name="cls" value="{{ rule.cls if rule else '' }}" required {% if editing %}readonly{% endif %}>
+    {% else %}
+    <select name="cls" class="form-select" data-class-picker required>
+      <option value="">Выберите класс</option>
+      {% for config in configurations %}
+      <optgroup label="{{ config.name }}" data-config="{{ config.uid }}">
+        {% for cls in config.classes %}<option value="{{ cls.name }}" {% if rule and rule.cfg == config.uid and rule.cls == cls.name %}selected{% endif %}>{{ cls.label }}{% if cls.label != cls.name %} ({{ cls.name }}){% endif %}</option>{% endfor %}
+      </optgroup>
+      {% endfor %}
+    </select>
+    {% endif %}
+  </label>
+  <label class="col-md-6">UID конфигурации на другом сервере
+    <input class="form-control" name="remote_cfg" value="{{ rule.remote_cfg if rule else '' }}" placeholder="Заполните, если он отличается от местного" {% if editing %}readonly{% endif %}>
+  </label>
+  <div class="col-12 d-flex flex-wrap gap-3">
+    <label><input type="checkbox" name="outgoing" {% if not rule or rule.outgoing %}checked{% endif %}> Отправлять узлы этого класса</label>
+  </div>
+  <p class="col-12 small text-muted mb-0">Это правило отбирает и собственные узлы, и правки полученных от этого сервера копий.</p>
+  <label class="col-md-4" data-registration-mode>Какие узлы отправлять
+    <select class="form-select" name="mode">
+      {% set selected_mode = rule.mode if rule else 'all' %}
+      {% if selected_mode == 'table' and rule.rules == '[]' %}{% set selected_mode = 'all' %}{% endif %}
+      {% for key, label in [('all', 'Все узлы'), ('table', 'Таблица условий'), ('python', 'Обработчик Python')] %}
+      <option value="{{ key }}" {% if selected_mode == key %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <div class="col-12" data-conditions>
+    <div class="table-responsive">
+      <table class="table table-sm align-middle">
+        <thead><tr><th>Поле</th><th>Оператор</th><th>Тип</th><th>Значения</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <button class="btn btn-sm btn-outline-secondary" type="button" data-add>Добавить условие</button>
+  </div>
+  <div class="col-12" data-python>
+    <label class="w-100">Код обработчика регистрации
+      <textarea class="form-control font-monospace" name="handler" rows="8" spellcheck="false" data-registration-code>{{ rule.handler if rule else '' }}</textarea>
+    </label>
+    <button class="btn btn-sm btn-outline-secondary mt-2" type="button" data-generate>Сформировать из условий</button>
+    <button class="btn btn-sm btn-outline-danger mt-2" type="button" data-clear-handler>Очистить код в форме</button>
+  </div>
+  <p class="col-12 text-danger mb-0" role="alert" data-error hidden></p>
+  <div class="col-12"><button class="btn btn-primary">Сохранить правило</button></div>
+</form>
+{% endmacro %}
+
+<div class="container py-4">
+  <div class="d-flex justify-content-between align-items-center gap-3 mb-3">
+    <h1 class="h3 mb-0">Серверный обмен</h1>
+    <a class="btn btn-outline-secondary" href="{{ url_for('contracts_page') }}">К контрактам</a>
+  </div>
+  <section class="card card-body mb-3" aria-label="Этот сервер">
+    <h2 class="h5">Этот сервер</h2>
+    <div class="d-flex flex-wrap align-items-center gap-2">ID <code id="local-exchange-id">{{ exchange_id }}</code>
+      <button type="button" class="btn btn-sm btn-outline-secondary" data-copy-id>Копировать ID</button>
+    </div>
+    <div class="small text-muted mt-2">Адрес открытой страницы <code>{{ local_url }}</code>. Если вы открыли localhost, на другом сервере укажите сетевой адрес этого компьютера.</div>
+    <div class="small text-muted">Общий ключ создаётся для пары серверов. У этого сервера нет одного ключа для всех подключений.</div>
+  </section>
+
+  <section class="card card-body mb-3" id="exchange-servers" aria-labelledby="exchange-servers-title">
+    <h2 class="h5" id="exchange-servers-title">Другие серверы <span class="text-muted fw-normal">({{ peers|length }})</span></h2>
+    {% if peers %}
+    <div class="list-group list-group-flush mb-2">
+      {% for peer in peers %}
+      {% set failed_edit = peer_draft and peer_draft.editing and peer_draft.id == peer.id %}
+      <div class="list-group-item px-0" data-peer-status="{{ peer.id }}">
+        <div class="d-flex justify-content-between align-items-start flex-wrap gap-2">
+          <div>
+            <strong>{{ peer.label or peer.url }}</strong>
+            <span class="badge {{ 'text-bg-light' if peer.enabled else 'text-bg-secondary' }} ms-1">{{ 'Обмен включён' if peer.enabled else 'На паузе' }}</span>
+            <div class="small text-muted text-break">{{ peer.url }} · ID <code>{{ peer.id }}</code></div>
+            <div class="small" data-last-delivery{% if not peer.last_ok %} hidden{% endif %}>Последняя доставка <time {% if peer.last_ok %}data-epoch="{{ peer.last_ok }}"{% endif %}></time></div>
+            <div class="small text-muted" data-no-delivery{% if peer.last_ok %} hidden{% endif %}>Подтверждённых доставок пока нет</div>
+            <div class="small text-danger" data-peer-error{% if not peer.last_error %} hidden{% endif %}>{{ peer.last_error }}</div>
+          </div>
+          <div class="d-flex gap-2 flex-wrap">
+            <a class="btn btn-sm btn-outline-secondary" href="{{ peer.url }}/server-exchange" target="_blank" rel="noopener noreferrer">Открыть панель сервера</a>
+            <a class="btn btn-sm btn-outline-primary" href="{{ url_for('server_exchange_page', selected_peer=peer.id, _anchor='exchange-new-rule') }}">Настроить отправку</a>
+          </div>
+        </div>
+        <details class="mt-2" {% if failed_edit %}open{% endif %}>
+          <summary>Настройки сервера</summary>
+          {{ peer_form(peer_draft if failed_edit else peer, true, form_error if failed_edit else '') }}
+          <div class="mt-3 d-flex flex-wrap gap-2 align-items-start">
+            <button type="button" class="btn btn-sm btn-outline-secondary" data-existing-key="{{ peer.id }}" data-csrf="{{ csrf }}">Показать общий ключ</button>
+            <input class="form-control form-control-sm w-auto font-monospace" aria-label="Общий ключ этого подключения" readonly size="43" data-key-value hidden>
+            <span class="small text-danger" role="alert" data-key-error hidden></span>
+            <details class="ms-auto">
+              <summary class="text-danger">Удалить из списка</summary>
+              <form method="post" class="mt-2">
+                <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="remove_peer">
+                <input type="hidden" name="peer" value="{{ peer.id }}">
+                <p class="small text-muted mb-2">Обмен с этим сервером остановится. Узлы и правила сохранятся, подключение можно восстановить.</p>
+                <button class="btn btn-sm btn-outline-danger">Убрать подключение</button>
+              </form>
+            </details>
+          </div>
+        </details>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="text-muted">Список пуст. Сохраните первый сервер, с которым хотите обмениваться узлами.</p>
+    {% endif %}
+    {% set adding_peer = peer_draft and not peer_draft.editing %}
+    <details class="border rounded p-3" {% if not peers or adding_peer %}open{% endif %}>
+      <summary class="fw-semibold">Добавить другой сервер</summary>
+      <p class="small mt-2 mb-2">Возьмите ID со страницы «Серверный обмен» на другом сервере. Сгенерируйте ключ на одной стороне и вставьте тот же ключ на второй.</p>
+      <button type="button" class="btn btn-sm btn-outline-secondary" data-secret="{{ generated_secret }}">Подставить новый ключ</button>
+      {{ peer_form(peer_draft if adding_peer else none, false, form_error if adding_peer else '') }}
+    </details>
+    {% if archived_peers %}
+    <details class="mt-3">
+      <summary>Удалённые подключения ({{ archived_peers|length }})</summary>
+      {% for peer in archived_peers %}
+      <form method="post" class="mt-2 d-flex flex-wrap gap-2 align-items-center">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="restore_peer">
+        <input type="hidden" name="peer" value="{{ peer.id }}">
+        <span>{{ peer.label or peer.url }} · <code>{{ peer.id }}</code></span>
+        <button class="btn btn-sm btn-outline-secondary">Восстановить</button>
+      </form>
+      {% endfor %}
+    </details>
+    {% endif %}
+  </section>
+
+  <section class="card card-body mb-3" id="exchange-rules" aria-labelledby="exchange-rules-title">
+    <h2 class="h5" id="exchange-rules-title">Правила обмена <span class="text-muted fw-normal">({{ routes|length }})</span></h2>
+    {% if not peers %}
+      <p class="text-muted mb-0">Чтобы добавить правило, сначала <a href="#exchange-servers">сохраните другой сервер</a>.</p>
+    {% else %}
+    <p class="small text-muted mb-2">Чтобы филиал вернул правку полученной заявки, настройте отправку этого класса на филиале. Центр примет её по подключению и сверит исходную версию.</p>
+    {% for item in incoming %}
+      <p class="small mb-2">Принимается автоматически <strong>{{ item.cls }}</strong> · <code>{{ item.cfg }}</code> · от <code>{{ item.peer }}</code></p>
+    {% endfor %}
+    {% for rule in routes %}
+    {% set target = peers|selectattr('id', 'equalto', rule.peer)|first %}
+    {% set failed_edit = rule_draft and rule_draft.editing and (rule_draft.peer, rule_draft.cfg, rule_draft.cls) == (rule.peer, rule.cfg, rule.cls) %}
+    <details class="border-bottom py-2" {% if failed_edit %}open{% endif %}>
+      <summary><strong>{{ rule.cls }}</strong> · {{ target.label or target.url or rule.peer }} · {{ 'Отправка' if rule.outgoing else 'На паузе' }}</summary>
+      {{ rule_form(rule_draft if failed_edit else rule, true, form_error if failed_edit else '') }}
+      <details class="mt-3">
+        <summary>Удаление обработчика или правила</summary>
+        <form method="post" class="mt-2">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="peer" value="{{ rule.peer }}">
+          <input type="hidden" name="cfg" value="{{ rule.cfg }}">
+          <input type="hidden" name="cls" value="{{ rule.cls }}">
+          {% if rule.handler %}
+            <p class="small mb-1">При удалении Python-кода для отправки останется таблица условий, если она заполнена, или режим «Все узлы».</p>
+            <button type="submit" name="action" value="clear_handler" class="btn btn-sm btn-outline-danger mb-2">Удалить сохранённый обработчик</button>
+          {% endif %}
+          <p class="small mb-1">Удаление правила отменит ожидающие отправки по нему. Уже записанные узлы на серверах сохранятся.</p>
+          <button type="submit" name="action" value="remove_rule" class="btn btn-sm btn-outline-danger">Удалить правило</button>
+        </form>
+      </details>
+    </details>
+    {% endfor %}
+    {% if configurations == [] %}
+      <p class="text-muted mb-0">На этом сервере нет классов узлов для обмена. Добавьте конфигурацию с классом данных в Конструкторе.</p>
+    {% else %}
+      {% set adding_rule = rule_draft and not rule_draft.editing %}
+      <details class="border rounded p-3 mt-2" id="exchange-new-rule" {% if not routes or adding_rule or selected_peer %}open{% endif %}>
+        <summary class="fw-semibold">Добавить правило</summary>
+        {{ rule_form(rule_draft if adding_rule else none, false, form_error if adding_rule else '') }}
+      </details>
+    {% endif %}
+    {% endif %}
+  </section>
+
+  <section class="card card-body" id="exchange-queue" aria-labelledby="exchange-queue-title" {% if summary %}data-status-url="{{ url_for('server_exchange_status') }}"{% endif %}>
+    <h2 class="h5" id="exchange-queue-title">Очередь и конфликты</h2>
+    {% if not summary %}
+      <p class="text-muted mb-0">Очередь класса появится, как только вы <a href="#exchange-rules">сохраните правило</a>. При первом обмене проверяются существующие узлы, затем в очередь попадают новые изменения.</p>
+    {% else %}
+      <p class="small text-muted mb-2">Счётчики обновляются автоматически. Ноль означает, что сейчас ничего не ждёт проверки или доставки. Подтверждённая доставка видна в списке серверов.</p>
+    {% endif %}
+    {% for item in summary %}
+      <div class="border-top py-2" data-queue-cfg="{{ item.cfg }}" data-queue-class="{{ item.cls }}">
+        <div class="d-flex flex-wrap gap-3 align-items-center">
+          <strong>{{ item.cls }} <span class="text-muted">{{ item.cfg }}</span></strong>
+          {% if item.available %}
+          <a href="{{ url_for('server_exchange_queue', cfg=item.cfg, cls=item.cls, kind='registration') }}">К проверке <strong data-waiting>{{ item.waiting }}</strong></a>
+          <a href="{{ url_for('server_exchange_queue', cfg=item.cfg, cls=item.cls, kind='delivery') }}">К доставке <strong data-outgoing>{{ item.outgoing }}</strong></a>
+          {% else %}
+          <span>К проверке <strong data-waiting>{{ item.waiting }}</strong></span>
+          <span>К доставке <strong data-outgoing>{{ item.outgoing }}</strong></span>
+          {% endif %}
+          <a href="{{ url_for('server_exchange_page', cfg=item.cfg, cls=item.cls, _anchor='exchange-queue') }}">Открытые конфликты <strong data-conflicts>{{ item.open_conflicts }}</strong></a>
+          <form method="post" class="ms-auto">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="hidden" name="action" value="retry">
+            <input type="hidden" name="cfg" value="{{ item.cfg }}">
+            <input type="hidden" name="cls" value="{{ item.cls }}">
+            <button class="btn btn-sm btn-outline-secondary">Повторить ошибки</button>
+          </form>
+        </div>
+        <div class="small text-muted" data-scheduled{% if not item.scheduled %} hidden{% endif %}>Проверка существующих узлов запланирована.</div>
+        <div class="small text-danger" data-queue-errors>{{ item.errors|join(' · ') }}</div>
+        {% set batch_id = 'exchange-conflicts-' ~ loop.index %}
+        {% if item.conflicts %}
+          <form method="post" id="{{ batch_id }}" class="d-flex flex-wrap gap-2 my-2">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <input type="hidden" name="action" value="resolve_batch">
+            <input type="hidden" name="cfg" value="{{ item.cfg }}">
+            <input type="hidden" name="cls" value="{{ item.cls }}">
+            <button name="decision" value="apply" class="btn btn-sm btn-outline-primary">Принять выбранные</button>
+            <button name="decision" value="keep" class="btn btn-sm btn-outline-secondary">Отклонить выбранные</button>
+          </form>
+        {% endif %}
+        {% for conflict in item.conflicts %}
+          <label class="small py-1"><input type="checkbox" name="conflicts" form="{{ batch_id }}" value="{{ conflict.id }}:{{ conflict.live_version or 0 }}"> Выбрать {{ conflict.node }}</label>
+          <details class="py-2">
+            <summary>{{ conflict.node }} · {{ conflict.reason }} · <time data-epoch="{{ conflict.created }}"></time></summary>
+            <div class="row mt-2">
+              <div class="col-md-6"><p class="mb-1">Присланное изменение · {{ conflict.peer }}</p><pre class="border rounded p-2 text-wrap">{{ conflict.proposed | from_exchange_json | tojson(indent=2) }}</pre></div>
+              <div class="col-md-6"><p class="mb-1">Версия на момент конфликта</p><pre class="border rounded p-2 text-wrap">{{ conflict.current | from_exchange_json | tojson(indent=2) }}</pre></div>
+            </div>
+            {% if conflict.live_version is not none and conflict.live_version != (conflict.current | from_exchange_json)['_version'] %}
+              <p class="mb-1">Текущая версия {{ conflict.live_version }} · {{ conflict.live_status }}</p>
+              <pre class="border rounded p-2 text-wrap">{{ conflict.live_data | tojson(indent=2) }}</pre>
+            {% endif %}
+            <form method="post" class="d-flex gap-2">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <input type="hidden" name="action" value="resolve">
+              <input type="hidden" name="cfg" value="{{ item.cfg }}">
+              <input type="hidden" name="cls" value="{{ item.cls }}">
+              <input type="hidden" name="conflict" value="{{ conflict.id }}">
+              <input type="hidden" name="reviewed_version" value="{{ conflict.live_version or 0 }}">
+              <button name="decision" value="keep" class="btn btn-sm btn-outline-secondary">Оставить текущую версию</button>
+              {% if (conflict.proposed | from_exchange_json).kind == 'proposal' %}
+                <button name="decision" value="apply" class="btn btn-sm btn-outline-primary">Применить предложение</button>
+              {% endif %}
+            </form>
+          </details>
+        {% endfor %}
+      </div>
+    {% endfor %}
+  </section>
+</div>
+
+<template id="condition-row">
+  <tr>
+    <td><input class="form-control form-control-sm" data-field aria-label="Поле"></td>
+    <td><select class="form-select form-select-sm" data-operator aria-label="Оператор">
+      <option value="=">Равно</option><option value="!=">Не равно</option>
+      <option value="in">В списке</option><option value="not_in">Вне списка</option>
+    </select></td>
+    <td><select class="form-select form-select-sm" data-type aria-label="Тип">
+      <option value="string">Строка</option><option value="number">Число</option>
+      <option value="boolean">Да/нет</option><option value="date">Дата</option><option value="node">Ссылка</option>
+    </select></td>
+    <td>
+      <textarea class="form-control form-control-sm" rows="1" data-values aria-label="Значения" placeholder="По одному на строку"></textarea>
+      <div data-node-controls hidden>
+        <div class="d-flex flex-wrap gap-1 mb-2">
+          <select class="form-select form-select-sm" data-node-config aria-label="Конфигурация ссылки"></select>
+          <select class="form-select form-select-sm" data-node-class aria-label="Класс ссылки"></select>
+        </div>
+        <div data-node-selected></div>
+        <button type="button" class="btn btn-sm btn-outline-primary mt-1" data-node-open>Выбрать узел</button>
+        <div class="border rounded p-2 mt-2" data-node-picker hidden>
+          <input type="search" class="form-control form-control-sm" data-node-search aria-label="Поиск узлов" placeholder="Имя или код узла">
+          <div class="list-group mt-1 overflow-auto" style="max-height:14rem" data-node-results></div>
+          <button type="button" class="btn btn-sm btn-outline-secondary mt-1" data-node-more hidden>Показать ещё</button>
+        </div>
+      </div>
+    </td>
+    <td><button class="btn btn-sm btn-outline-danger" data-remove type="button">Убрать</button></td>
+  </tr>
+</template>
+<script type="application/json" id="exchange-class-catalog">{{ (configurations or [])|tojson }}</script>
+<span hidden data-exchange-options-url="{{ url_for('server_exchange_value_options') }}"></span>
+{% include '_registration_editor_assets.html' %}
+<script src="{{ url_for('static', filename='server_exchange.js', v='105') }}" defer></script>
+{% endblock %}

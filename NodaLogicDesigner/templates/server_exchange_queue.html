@@ -1,0 +1,64 @@
+{% extends 'base.html' %}
+{% block title %}Очередь серверного обмена · NodaLogic{% endblock %}
+{% block content %}
+<div class="container py-4">
+  <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-3">
+    <div>
+      <h1 class="h3">Очередь серверного обмена</h1>
+      <div>{{ cls }} · <code>{{ cfg }}</code></div>
+    </div>
+    <a class="btn btn-outline-secondary" href="{{ url_for('server_exchange_page', _anchor='exchange-queue') }}">К списку очередей</a>
+  </div>
+
+  <nav class="d-flex flex-wrap gap-2 mb-3" aria-label="Этапы очереди">
+    {% for value, label in [('registration', 'К проверке'), ('delivery', 'К доставке')] %}
+      <a class="btn {{ 'btn-primary' if value == kind else 'btn-outline-primary' }}" {% if value == kind %}aria-current="page"{% endif %}
+         href="{{ url_for('server_exchange_queue', cfg=cfg, cls=cls, kind=value) }}">{{ label }}</a>
+    {% endfor %}
+  </nav>
+
+  {% if selected %}
+    <section class="card card-body mb-3" id="queue-entry" aria-label="Выбранная запись">
+      {% if detail %}
+      <h2 class="h5">Запись №{{ detail.seq }} · {{ detail.node }}</h2>
+      <p class="small text-muted mb-2">{% if detail.peer %}Получатель <code>{{ detail.peer }}</code> · {% endif %}Попыток {{ detail.attempts }}{% if detail.op %} · Версия {{ detail.version }} · {{ 'Удаление узла' if detail.op == 'delete' else 'Запись узла' }}{% endif %}</p>
+      {% if detail.error %}<p class="text-danger">{{ detail.error }}</p>{% endif %}
+      {% if detail.preview %}<pre class="border rounded p-2 text-wrap" style="max-height:24rem; overflow:auto">{{ detail.preview }}</pre>{% endif %}
+      {% if detail.preview_error %}<p class="text-danger small">{{ detail.preview_error }}</p>{% endif %}
+      {% if detail.truncated %}<p class="small text-muted">Снимок слишком большой для полного предпросмотра.</p>{% endif %}
+      <form method="post">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="seq" value="{{ detail.seq }}">
+        <p class="small mb-2">{% if kind == 'registration' %}Это изменение не попадёт в отправку ни одному получателю. Новая запись узла снова попадёт в проверку.{% else %}Будет отменено только это сообщение. Данные в хранилищах не удаляются, уже полученное сообщение отозвать нельзя.{% endif %}</p>
+        <button class="btn btn-outline-danger">Удалить из очереди</button>
+      </form>
+      {% else %}
+        <p class="mb-0">Запись уже обработана или удалена.</p>
+      {% endif %}
+    </section>
+  {% endif %}
+
+  {% if entries %}
+    <div class="table-responsive">
+      <table class="table table-sm align-middle">
+        <thead><tr><th>№</th><th>ID узла</th><th>Получатель</th><th>Попыток</th><th>Последняя ошибка</th><th></th></tr></thead>
+        <tbody>
+        {% for item in entries %}
+          <tr>
+            <td>{{ item.seq }}</td><td class="text-break">{{ item.node }}</td><td class="text-break">{{ item.peer or 'По правилам класса' }}</td>
+            <td>{{ item.attempts }}</td><td class="text-danger">{{ item.error }}</td>
+            <td><a href="{{ url_for('server_exchange_queue', cfg=cfg, cls=cls, kind=kind, before=before, entry=item.seq, _anchor='queue-entry') }}">Просмотреть</a></td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <p class="text-muted">На этом этапе сейчас нет записей.</p>
+  {% endif %}
+  <div class="d-flex gap-2">
+    <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('server_exchange_queue', cfg=cfg, cls=cls, kind=kind) }}">Обновить список</a>
+    {% if next_before %}<a class="btn btn-sm btn-outline-secondary" href="{{ url_for('server_exchange_queue', cfg=cfg, cls=cls, kind=kind, before=next_before) }}">Более ранние записи</a>{% endif %}
+  </div>
+</div>
+{% endblock %}

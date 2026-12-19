@@ -7,6 +7,7 @@ import re
 import time
 from contextlib import ExitStack
 from .repository import ModelRepository
+from server_settings import number_setting
 
 # Native lock: gevent may monkey-patch threading.Lock.
 try:
@@ -54,7 +55,7 @@ def context_limit(model):
     # Repository names retain the exported KV size (e.g. ekv4096).
     # Unknown model: conservative default, not an actual runtime capability probe.
     match = re.search(r'(?:e?kv)[ _-]*(\d+)', str(model.get('id', '')) + ' ' + str(model.get('name', '')), re.I)
-    return int(os.getenv('NODA_AI_CONTEXT_TOKENS') or model.get("context_tokens") or (match.group(1) if match else 4096))
+    return int(number_setting("NODA_AI_CONTEXT_TOKENS") or model.get("context_tokens") or (match.group(1) if match else 4096))
 
 
 def _budget(engine, history, prompt, context, requested):
@@ -103,7 +104,7 @@ def _generate(messages, require_json, max_tokens, selection, allow_unpublished=F
         model = repo.get(mid, ver) if allow_unpublished else local_model(selection, repo)
         context = context_limit(model)
         if context < 256: raise ValueError("Invalid AI context limit")
-        limit = max(1, min(int(max_tokens or 512), int(os.getenv('NODA_AI_MAX_OUTPUT_TOKENS', str(min(4096, max(512, context // 8)))))))
+        limit = max(1, min(int(max_tokens or 512), (number_setting("NODA_AI_MAX_OUTPUT_TOKENS") or min(4096, max(512, context // 8)))))
         reused = _ENGINE is not None and _ENGINE_KEY == (str(path), context)
         engine = _engine_locked(litert_lm, path, context)
         loaded = time.monotonic()

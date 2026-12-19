@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_system_user_id.html" import system_user_id_value with context %}
 
 {% block content %}
 <div class="container mt-4">
@@ -151,7 +152,10 @@
                     <tbody>
                         {% for user, device_count in users_with_stats %}
                         <tr>
-                            <td>{{ user.id }}</td>
+                            <td>
+                                {{ user.id }}
+                                {{ system_user_id_value(system_user_ids.get(user.id)) }}
+                            </td>
                             <td>{{ user.email }}</td>
                             <td>{{ user.config_display_name or 'Not set' }}</td>
                             <td>{{ device_count }}</td>
@@ -197,4 +201,7 @@ document.querySelectorAll('.solution-issue-key').forEach(function (button) {
     });
 });
 </script>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='system_user_id.js') }}"></script>
 {% endblock %}

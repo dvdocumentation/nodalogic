@@ -1,0 +1,11 @@
+{% macro system_user_id_value(value) %}
+  {% if value %}
+  <div class="d-flex align-items-center gap-2 flex-wrap small" data-system-user-id>
+    <span class="text-muted">_id=</span>
+    <code class="text-break" data-system-user-id-value>{{ value }}</code>
+    <button class="btn btn-sm btn-outline-secondary py-0" type="button" data-copy-system-user-id data-copied-label="{{ _('Copied') }}">
+      <i class="bi bi-copy"></i> {{ _('Copy') }}
+    </button>
+  </div>
+  {% endif %}
+{% endmacro %}

@@ -10088,3 +10088,80 @@ msgstr "Could not install the configuration: "
 msgid "Не удалось создать платеж: "
 msgstr "Could not create the payment: "
 
+
+msgid "Default web list view"
+msgstr "Default web list view"
+
+msgid "List view"
+msgstr "List view"
+
+msgid "Pages"
+msgstr "Pages"
+
+msgid "Use creation order for paginated lists"
+msgstr "Use creation order for paginated lists"
+
+msgid "Previous"
+msgstr "Previous"
+
+msgid "Next"
+msgstr "Next"
+
+msgid "Pagination is unavailable for this search or repository."
+msgstr "Pagination is unavailable for this search or repository."
+
+msgid "To enable pagination, rebuild the index in the configurator. The current list is limited."
+msgstr "To enable pagination, rebuild the index in the configurator. The current list is limited."
+
+msgid "To sort by this field, rebuild the index in the configurator."
+msgstr "To sort by this field, rebuild the index in the configurator."
+
+msgid "Map"
+msgstr "Map"
+
+msgid "Sort by date"
+msgstr "Sort by date"
+
+msgid "Creation order"
+msgstr "Creation order"
+
+msgid "Newest first"
+msgstr "Newest first"
+
+msgid "Oldest first"
+msgstr "Oldest first"
+
+msgid "Sort"
+msgstr "Sort"
+
+msgid "Search without a text index scans the class."
+msgstr "Search without a text index scans the class."
+
+msgid "Semantic search returns at most the configured candidate limit; the paging default is 1000."
+msgstr "Semantic search returns at most the configured candidate limit; the paging default is 1000."
+
+#: editor_routes.py
+#, python-format
+msgid "Copy of %(name)s"
+msgstr "Copy of %(name)s"
+
+#: editor_routes.py
+msgid "Profile copied"
+msgstr "Profile copied"
+
+#: templates/users_manage.html
+msgid "Full data access"
+msgstr "Full data access"
+
+#: templates/users_manage.html
+msgid "All data of permitted configurations without profile or RLS restrictions"
+msgstr "All data of permitted configurations without profile or RLS restrictions"
+
+msgid "System user"
+msgstr "System user"
+
+msgid "System fields _id, name and login are read-only. Define additional application fields here."
+msgstr "System fields _id, name and login are read-only. Define additional application fields here."
+
+msgid "Edit system user application fields"
+msgstr "Edit system user application fields"

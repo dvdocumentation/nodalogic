@@ -69,7 +69,9 @@ let inFlight=false,reloadQueued=false,sectionRequestSerial=0,nodePress=null;
 let sectionPageCursors=[null],sectionPageNumber=0,sectionPageSignature=null;
 let sectionSortHeader='',sectionSortDirection='asc',sectionSortContext=null;
 const sectionPagingScanMessage='scan',sectionPagingUnavailableMessage='unavailable',sectionPagingSemanticMessage='semantic',sectionPagingRebuildMessage='rebuild',sectionSortRebuildMessage='sort-rebuild';
-let mode='table',isDashboard=false,sectionCode='s',sectionConfigUid='cfg';
+let mode=null,isDashboard=false,sectionCode='s',sectionConfigUid='cfg';
+let sectionInitialData={ok:true,items:[],meta:{web_list_view:'table',page:{enabled:true,has_more:true,next_cursor:'initial'}}};
+const sectionInitialHidden='[]';
 const apiSection='http://localhost/client/api/section_data';
 const els={q:{value:''},nlCss:{},sectionPager:{},sectionPrev:{},sectionNext:{},sectionPageNumber:{},sectionPagingNotice:{}};
 const document={getElementById(id){return els[id] || null;},querySelector(){return null;}};
@@ -86,6 +88,10 @@ async function fetch(url){
   return {json:async()=>({ok:true,items:[],meta:{page:rebuild ? {enabled:false,rebuild_index:{class:'Order',index:'status'}} : {enabled:true,has_more:true,next_cursor:'cursor'+sent.length}}})};
 }
 (async()=>{
+  await loadSection();
+  assert.equal(sent.length,0);
+  assert.equal(mode,'table');
+  assert.equal(sectionPageCursors[1],'initial');
   await loadSection();
   assert.equal(sent[0].searchParams.get('paging'),'1');
   assert.equal(sent[0].searchParams.get('omit_grid_table_values'),'1');

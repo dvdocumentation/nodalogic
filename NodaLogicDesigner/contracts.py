@@ -1,4 +1,5 @@
 """Contract API and data delivery. Dependencies on the main runtime are bound at startup."""
+import ast
 import base64
 import hashlib
 import json
@@ -9,6 +10,7 @@ import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
+from functools import lru_cache
 from flask import abort, current_app, flash, g, has_request_context, jsonify, redirect, render_template, request, url_for
 from flask_login import current_user
 from sqlalchemy import select, text
@@ -16,7 +18,7 @@ import sqlalchemy as sa
 import nodes as _nodes_mod
 from nodes import extract_internal_id
 from extensions import db
-from models import Configuration, Contract, ContractAck, ContractObject, UserConfigAccess
+from models import Configuration, Contract, ContractAck, ContractObject, UserConfigAccess, User
 
 def _contract_raw_storage_count(ref: dict) -> int:
     """Count stored nodes without loading payloads or constructing Node objects."""
@@ -41,14 +43,23 @@ def _contract_raw_storage_count(ref: dict) -> int:
 
 
 def _contract_total_object_count(contract: Contract):
-    """Fast count for the contracts list page.
-
-    Opening the page must never build a live snapshot. Class contracts are counted
-    directly in their SqliteDict tables; pushed rows are counted by SQL. Pushed
-    overrides can make the displayed number slightly higher than the delivered
-    unique-object count, but the operation stays bounded and does not block the server.
-    """
+    """Count registered versions without running contract predicates."""
     source_type = _normalize_contract_source_type(getattr(contract, 'source_type', 'class'))
+    if source_type == 'class':
+        count = 0
+        for ref in _contract_class_refs(contract):
+            path = _contract_registered_storage_path(ref)
+            if not path:
+                continue
+            conn = sqlite3.connect(path, timeout=2.0)
+            try:
+                count += conn.execute('SELECT COUNT(*) FROM exchange_contract_ready WHERE contract=? AND signature=?',
+                                      (contract.uid, _contract_refs_signature([ref]))).fetchone()[0]
+            except sqlite3.OperationalError:
+                continue
+            finally:
+                conn.close()
+        return count
     try:
         pushed_count = int(db.session.execute(
             select(sa.func.count(ContractObject.id)).where(ContractObject.contract_id == contract.id)
@@ -56,14 +67,6 @@ def _contract_total_object_count(contract: Contract):
     except Exception:
         pushed_count = 0
 
-    if source_type == 'class':
-        live_count = 0
-        for ref in (_contract_class_refs(contract) or []):
-            try:
-                live_count += _contract_raw_storage_count(ref)
-            except Exception:
-                continue
-        return live_count + pushed_count
     if source_type == 'external_only':
         return pushed_count
     # A global-index count requires executing the index query. Do it only when the
@@ -169,19 +172,19 @@ def _contract_object_version(payload: dict) -> str:
 
 def _contract_public_url(contract: Contract) -> str:
     if has_request_context():
-        return url_for("contract_download", contract_uid=contract.uid, _external=True)
+        return _api_external_url("contract_download", contract_uid=contract.uid)
     return f"{PUBLIC_API_BASE_URL}/api/contracts/{contract.uid}"
 
 
 def _contract_ack_url(contract: Contract) -> str:
     if has_request_context():
-        return url_for("contract_ack", contract_uid=contract.uid, _external=True)
+        return _api_external_url("contract_ack", contract_uid=contract.uid)
     return f"{PUBLIC_API_BASE_URL}/api/contracts/{contract.uid}/ack"
 
 
 def _contract_add_url(contract: Contract) -> str:
     if has_request_context():
-        return url_for("contract_add_info", contract_uid=contract.uid, _external=True)
+        return _api_external_url("contract_add_info", contract_uid=contract.uid)
     return f"{PUBLIC_API_BASE_URL}/api/contracts/{contract.uid}/add"
 
 
@@ -254,7 +257,16 @@ def _parse_contract_class_refs_value(value):
             elif isinstance(item, dict):
                 cfg_uid = str(item.get('config_uid') or item.get('source_config_uid') or item.get('uid') or '').strip()
                 class_name = str(item.get('class_name') or item.get('name') or '').strip()
-                refs.append({'config_uid': cfg_uid, 'class_name': class_name})
+                ref = {'config_uid': cfg_uid, 'class_name': class_name}
+                if 'rules' in item:
+                    rules = item['rules']
+                    if not isinstance(rules, list):
+                        raise ValueError('Contract rules must be a list')
+                    ref['rules'] = rules
+                for key in ('registration_mode', 'registration_handler'):
+                    if key in item:
+                        ref[key] = item[key]
+                refs.append(ref)
     return refs
 
 
@@ -282,7 +294,40 @@ def _contract_class_refs_from_data(data: dict, fallback_config_uid: str = '', fa
         if key in seen:
             continue
         seen.add(key)
-        out.append({'config_uid': cfg_uid, 'class_name': class_name})
+        normalized = {'config_uid': cfg_uid, 'class_name': class_name}
+        rules = ref.get('rules', [])
+        mode = ref.get('registration_mode', 'table' if rules else 'all')
+        if mode not in ('table', 'all', 'python'):
+            raise ValueError('Неизвестный режим регистрации контракта.')
+        if mode == 'all':
+            # Keep implicit legacy class references stable for existing download cursors.
+            if 'registration_mode' in ref:
+                normalized['registration_mode'] = 'all'
+            out.append(normalized)
+            continue
+        if not isinstance(rules, list):
+            raise ValueError('Contract rules must be a list')
+        for rule in rules:
+            if not isinstance(rule, dict) or not str(rule.get('field') or '').strip():
+                raise ValueError('Each contract condition needs a field')
+            if str(rule.get('op') or 'in') not in ('=', '!=', 'in', 'not_in'):
+                raise ValueError('Unknown contract condition operator')
+            if str(rule.get('value_type') or 'string') not in ('string', 'number', 'boolean', 'date', 'node'):
+                raise ValueError('Unknown contract condition value type')
+            if not isinstance(rule.get('values'), list) or not rule['values']:
+                raise ValueError('Each contract condition needs a value')
+        if rules:
+            normalized['rules'] = rules
+        if mode != 'table':
+            normalized['registration_mode'] = mode
+        if mode == 'python':
+            handler = ref.get('registration_handler', '')
+            if not isinstance(handler, str):
+                raise ValueError('Обработчик регистрации должен быть текстом Python.')
+            handler = handler.strip() or _generate_registration_handler(rules)
+            _compile_contract_registration(handler)
+            normalized['registration_handler'] = handler
+        out.append(normalized)
     return out
 
 
@@ -313,6 +358,74 @@ def _assert_contract_class_refs_accessible(refs, actor):
 
 def _contract_ref_prefix(ref: dict) -> str:
     return f"{str((ref or {}).get('config_uid') or '').strip()}${str((ref or {}).get('class_name') or '').strip()}$"
+
+
+@lru_cache(maxsize=128)
+def _compile_contract_registration(source):
+    # Contract editors need expressions over node data, not general server Python access.
+    allowed = (ast.Module, ast.Assign, ast.If, ast.Expr, ast.Constant, ast.Name,
+               ast.List, ast.Tuple, ast.Dict, ast.Set, ast.Subscript, ast.Slice,
+               ast.Load, ast.Store, ast.Compare, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE,
+               ast.In, ast.NotIn, ast.Is, ast.IsNot, ast.BoolOp, ast.And, ast.Or, ast.Not,
+               ast.UnaryOp, ast.UAdd, ast.USub, ast.BinOp, ast.Sub, ast.Div, ast.FloorDiv,
+               ast.IfExp, ast.Call, ast.keyword, ast.Attribute, ast.ListComp, ast.GeneratorExp, ast.comprehension)
+    functions = {'_rls_get', '_rls_list', '_rls_norm', '_rls_matches', 'str', 'int', 'float',
+                 'bool', 'len', 'any', 'all', 'min', 'max', 'sum'}
+    methods = {'get', 'lower', 'upper', 'casefold', 'startswith', 'endswith', 'strip'}
+    if len(source) > 16000:
+        raise ValueError('Код обработчика контракта превышает 16000 символов.')
+    try:
+        tree = ast.parse(source, mode='exec')
+    except SyntaxError as exc:
+        raise ValueError(f'Некорректный Python, строка {exc.lineno}: {exc.msg}') from exc
+    operations = list(ast.walk(tree))
+    if len(operations) > 1600:
+        raise ValueError('Обработчик контракта слишком сложный.')
+    for node in operations:
+        if not isinstance(node, allowed):
+            raise ValueError(f'В обработчике контракта не поддерживается {type(node).__name__}.')
+        if isinstance(node, ast.Name) and (node.id.startswith('__') or
+                                          isinstance(node.ctx, ast.Store) and node.id in functions):
+            raise ValueError('Недопустимое имя в обработчике регистрации.')
+        if isinstance(node, ast.Assign) and any(not isinstance(target, ast.Name) for target in node.targets):
+            raise ValueError('Обработчик может присваивать значения только переменным.')
+        if isinstance(node, ast.Attribute) and node.attr not in methods:
+            raise ValueError('Допустимы только методы чтения словарей и строк.')
+        if isinstance(node, ast.Call) and not (isinstance(node.func, ast.Name) and node.func.id in functions
+                                               or isinstance(node.func, ast.Attribute) and node.func.attr in methods):
+            raise ValueError('Вызов этой функции в обработчике контракта не разрешён.')
+        if isinstance(node, (ast.ListComp, ast.GeneratorExp)) and (len(node.generators) != 1 or
+                any(isinstance(child, (ast.ListComp, ast.GeneratorExp)) for child in list(ast.walk(node))[1:])):
+            raise ValueError('Циклы внутри списковых выражений должны быть одиночными.')
+    return compile(tree, '<contract registration>', 'exec')
+
+
+def _contract_matches_ref(payload, ref):
+    rules = ref.get('rules') or []
+    mode = ref.get('registration_mode', 'table' if rules else 'all')
+    if mode == 'all':
+        return True
+    if mode == 'python':
+        data = _contract_flatten_payload(payload)
+        data = json.loads(json.dumps(data, ensure_ascii=False, default=str))
+        try:
+            return _run_contract_registration(_compile_contract_registration(ref['registration_handler']),
+                                              ref['config_uid'], ref['class_name'],
+                                              _raw_id_part_for_contract(_object_id_from_payload(data)), data)
+        except Exception as exc:
+            raise ValueError(f"Ошибка обработчика регистрации класса {ref['class_name']}.") from exc
+    if not rules:
+        return True
+    # Apply the same type conversion and AND semantics as the RLS table.
+    return bool(_eval_rls_rules(_contract_flatten_payload(payload), rules))
+
+
+def _contract_matches_payload(contract, payload):
+    target = _contract_payload_target_ref(payload)
+    for ref in _contract_class_refs(contract):
+        if (ref['config_uid'], ref['class_name']) == (target.get('config_uid'), target.get('class_name')):
+            return _contract_matches_ref(payload, ref)
+    return False
 
 
 def _contract_class_ref_string(ref: dict) -> str:
@@ -480,6 +593,32 @@ def _get_owned_contract_or_404(contract_uid: str, actor=None) -> Contract:
     return contract
 
 
+def _get_download_contract_or_404(contract_uid):
+    actor = _request_actor_for_contract_write()
+    if actor is None:
+        abort(401)
+    contract = db.session.execute(select(Contract).where(Contract.uid == str(contract_uid).strip())).scalar_one_or_none()
+    if contract is None:
+        abort(404)
+    if contract.user_id == actor.id:
+        return contract
+    owner = db.session.get(User, contract.user_id)
+    refs = _contract_class_refs(contract)
+    if (owner and (owner.parent_user_id or owner.id) == (actor.parent_user_id or actor.id)
+            and _normalize_contract_source_type(contract.source_type) == 'class'
+            and refs and all(user_can_access_config(actor, ref['config_uid']) for ref in refs)
+            and any(user_can_access_class(actor, ref['config_uid'], ref['class_name']) for ref in refs)):
+        return contract
+    abort(403)
+
+
+def _contract_delivery_device(contract, device_id):
+    actor = getattr(g, 'api_user', None)
+    if device_id and actor and (actor.id != contract.user_id or actor.parent_user_id):
+        return f'{actor.id}:{device_id}'
+    return device_id
+
+
 def _load_live_contract_snapshot(contract: Contract):
     class_jsons = []
     items = {}
@@ -561,6 +700,8 @@ def _load_live_contract_snapshot(contract: Contract):
                 if not object_id:
                     continue
                 normalized = _normalize_contract_object_for_class(payload, ref) if source_type == 'class' else payload
+                if source_type == 'class' and not _contract_matches_ref(normalized, ref):
+                    continue
                 normalized_id = _object_id_from_payload(normalized) or object_id
                 items[normalized_id] = {
                     'payload': normalized,
@@ -584,6 +725,8 @@ def _load_pushed_contract_snapshot(contract: Contract):
                 payload = _contract_ensure_full_refs(_contract_flatten_payload(payload), ref)
             else:
                 payload = _contract_flatten_payload(payload)
+            if not _contract_matches_payload(contract, payload):
+                continue
         object_id = _object_id_from_payload(payload) or str(row.object_id or '').strip()
         if not object_id:
             continue
@@ -606,6 +749,8 @@ def _contract_payload_data_for_node(payload: dict) -> dict:
     nested = payload.get('_data')
     if isinstance(nested, dict):
         data.update(nested)
+    # This is an operation context, never a property imported from a peer.
+    data.pop('_exchange', None)
 
     # External callers sometimes push flat objects instead of Node.to_dict().
     # Keep business fields from the top level, but do not copy storage metadata.
@@ -644,7 +789,7 @@ def _contract_payload_target_ref(payload: dict) -> dict:
     return {'config_uid': cfg_uid, 'class_name': class_name} if cfg_uid and class_name else {}
 
 
-def _contract_materialize_class_payloads(contract: Contract, payloads) -> dict:
+def _contract_materialize_class_payloads(contract: Contract, payloads, *, exchange=False) -> dict:
     """Create/update real Node objects for source_type=class contract payloads.
 
     ContractObject is the delivery cache. This helper additionally writes the same
@@ -706,7 +851,10 @@ def _contract_materialize_class_payloads(contract: Contract, payloads) -> dict:
                     node = node_class(internal_id, cfg_uid)
                     node_data = _contract_payload_data_for_node(payload)
                     if node_data:
-                        node.update_data(node_data)
+                        if exchange:
+                            node.update_data(node_data, event_context={'_exchange': True})
+                        else:
+                            node.update_data(node_data)
                     if existed:
                         stats['updated'] += 1
                     else:
@@ -978,13 +1126,39 @@ def _contract_ref_priority(ref: dict) -> tuple:
 
 
 def _contract_refs_signature(refs) -> str:
-    value = '|'.join(_contract_class_ref_string(ref) for ref in (refs or []))
+    value = json.dumps(refs or [], sort_keys=True, ensure_ascii=False, separators=(',', ':'))
     return hashlib.sha256(value.encode('utf-8')).hexdigest()[:20]
 
 
-def _contract_delta_cursor_decode(value: str, refs) -> dict:
+def registration_specs():
+    contracts = db.session.execute(select(Contract).where(sa.or_(
+        Contract.source_type == 'class', Contract.source_type.is_(None), Contract.source_type == '',
+    ))).scalars()
+    specs = {}
+    for contract in contracts:
+        try:
+            refs = _contract_class_refs(contract)
+        except ValueError:
+            continue
+        for ref in refs:
+            key = (contract.uid, ref['config_uid'], ref['class_name'])
+            specs[key] = (_contract_refs_signature([ref]), ref)
+    return specs
+
+
+def registered_payload(record, ref):
+    if not isinstance(record, dict):
+        return None
+    payload = _normalize_contract_object_for_class(record, ref)
+    object_id = _object_id_from_payload(payload)
+    if not object_id or not _contract_matches_ref(payload, ref):
+        return None
+    return object_id, _contract_live_object_version(payload), json.dumps(payload, ensure_ascii=False, default=str)
+
+
+def _contract_delta_cursor_decode(value: str, refs, signature=None) -> dict:
     refs = list(refs or [])
-    signature = _contract_refs_signature(refs)
+    signature = signature or _contract_refs_signature(refs)
     default = {
         'v': 2,
         'sig': signature,
@@ -1271,17 +1445,17 @@ def _contract_changed_storage_page(ref: dict, after_seq: int, row_limit: int):
         conn.close()
 
 
-def _contract_pushed_mismatch_page(contract: Contract, device_id: str, limit: int):
+def _contract_pushed_mismatch_page(contract: Contract, device_id: str, limit: int, after_id: int = 0):
     if limit <= 0:
         return []
     ids = [int(row[0]) for row in db.session.execute(text(
         'SELECT co.id FROM contract_object AS co '
         'LEFT JOIN contract_ack AS ca ON '
         ' ca.contract_id=co.contract_id AND ca.device_id=:device_id AND ca.object_id=co.object_id '
-        'WHERE co.contract_id=:contract_id '
+        'WHERE co.contract_id=:contract_id AND co.id>:after_id '
         'AND (ca.id IS NULL OR COALESCE(ca.object_version,\'\') <> COALESCE(co.object_version,\'\')) '
         'ORDER BY co.id LIMIT :row_limit'
-    ), {'device_id': str(device_id), 'contract_id': int(contract.id), 'row_limit': int(limit)}).all()]
+    ), {'device_id': str(device_id), 'contract_id': int(contract.id), 'row_limit': int(limit), 'after_id': int(after_id)}).all()]
     if not ids:
         return []
     rows = db.session.execute(
@@ -1298,6 +1472,7 @@ def _contract_pushed_mismatch_page(contract: Contract, device_id: str, limit: in
         if not object_id:
             continue
         out.append({
+            'scan_id': row.id,
             'object_id': str(object_id),
             'payload': payload,
             'version': _contract_object_version(payload) or str(row.object_version or ''),
@@ -1305,14 +1480,96 @@ def _contract_pushed_mismatch_page(contract: Contract, device_id: str, limit: in
     return out
 
 
-def _contract_build_delivery_page(contract: Contract, device_id: str = '', limit: int = 1000, cursor: str = ''):
-    """Build one bounded, index-driven delta page.
+def _contract_registered_storage_path(ref):
+    from server_exchange import CLASS_PATTERN, ID_PATTERN
+    cfg, cls = ref['config_uid'], ref['class_name']
+    if not ID_PATTERN.fullmatch(cfg) or not CLASS_PATTERN.fullmatch(cls):
+        return ''
+    path = os.path.join(_nodes_mod.STORAGE_BASE_PATH, f'{cls}_{cfg}.sqlite')
+    return path if os.path.isfile(path) else ''
 
-    v2 first resolves never-ACKed IDs with an indexed anti-join, then consumes a
-    storage-side change log maintained by SQLite triggers. After the initial pass,
-    the client persists ``resume_cursor`` and later requests no longer rescan the
-    100k-item catalog.
-    """
+
+def _registered_contract_rows(contract, ref, after, limit, priority_device=None):
+    path = _contract_registered_storage_path(ref)
+    if not path:
+        return []
+    conn = sqlite3.connect(path, timeout=15.0)
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='exchange_contract_ready'").fetchone():
+            return []
+        query = '''SELECT r.seq,r.object_id,r.version,r.body FROM exchange_contract_ready r
+                   WHERE r.contract=? AND r.signature=? AND r.seq>?'''
+        values = [contract.uid, _contract_refs_signature([ref]), after]
+        if priority_device is not None:
+            app_path = _contract_app_sqlite_path()
+            if not app_path:
+                return []
+            conn.execute('ATTACH DATABASE ? AS nodadb', (app_path,))
+            query += ''' AND NOT EXISTS (SELECT 1 FROM nodadb.contract_ack a
+                WHERE a.contract_id=? AND a.device_id=? AND a.object_id=r.object_id AND a.object_version=r.version)'''
+            values.extend((contract.id, priority_device))
+        conn.execute('PRAGMA query_only=ON')
+        return conn.execute(query + ' ORDER BY r.seq LIMIT ?', (*values, limit)).fetchall()
+    finally:
+        conn.close()
+
+
+def _registered_contract_delivery(contract, device_id, limit, cursor, started):
+    refs = sorted(_contract_class_refs(contract), key=_contract_ref_priority)
+    actor = getattr(g, 'api_user', None) if has_request_context() else None
+    signature = 'registration-' + _contract_refs_signature(refs)
+    if actor is not None and (actor.id != contract.user_id or actor.parent_user_id):
+        signature += '-user-' + str(actor.id)
+    state = _contract_delta_cursor_decode(cursor, refs, signature)
+    ref_index = min(state['ref'], len(refs))
+    seqs = state['seqs']
+    out, acks = [], []
+    scanned = 0
+
+    def add(rows, ref):
+        for _, uid, version, body in rows:
+            item = json.loads(body)
+            if actor is not None and not user_can_access_node(actor, ref['config_uid'], ref['class_name'], uid, _contract_flatten_payload(item)):
+                continue
+            out.append(item)
+            acks.append({'_id': uid, 'version': version})
+
+    priority = False
+    if device_id and (actor is None or not getattr(actor, "parent_user_id", None)):
+        for ref in refs:
+            if _contract_ref_priority(ref)[0] >= 10 or len(out) >= limit:
+                break
+            ordered = _registered_contract_rows(contract, ref, 0, limit - len(out), priority_device=device_id)
+            scanned += len(ordered)
+            add(ordered, ref)
+        priority = bool(out)
+
+    while not priority and ref_index < len(refs) and len(out) < limit and scanned < 5000:
+        read_size = min(1000, limit - len(out), 5000 - scanned)
+        previous = min(seqs[ref_index], 2**63 - 1)
+        rows = _registered_contract_rows(contract, refs[ref_index], previous, read_size)
+        scanned += len(rows)
+        if rows:
+            seqs[ref_index] = rows[-1][0]
+            acked = _contract_ack_map_for_ids(contract.id, device_id, [row[1] for row in rows])
+            add((row for row in rows if acked.get(row[1]) != row[2]), refs[ref_index])
+        if len(rows) < read_size:
+            ref_index += 1
+        _contract_cooperate()
+
+    has_more = priority or ref_index < len(refs)
+    page = state['page'] + int(has_more)
+    resume = dict(v=2, sig=signature, initialized=True, phase='changes', ref=0, seqs=seqs, page=page)
+    next_cursor = _contract_cursor_encode(dict(resume, ref=ref_index)) if has_more else ''
+    return {'_class': _contract_class_ref_string(refs[0]) if len(refs) == 1 else {},
+            '_data_objects': out, '_acks': acks, 'protocol': 'paged_ack_v2', 'returned': len(out),
+            'page_size': limit, 'scanned': scanned, 'has_more': has_more, 'next_cursor': next_cursor,
+            'resume_cursor': _contract_cursor_encode(resume), 'priority_page': priority, 'page_seq': page,
+            'server_ms': round((time.perf_counter() - started) * 1000, 2)}
+
+
+def _contract_build_delivery_page(contract: Contract, device_id: str = '', limit: int = 1000, cursor: str = ''):
+    """Page materialized registrations for class contracts and existing data for other sources."""
     started = time.perf_counter()
     source_type = _normalize_contract_source_type(getattr(contract, 'source_type', 'class'))
     limit = max(1, min(2000, int(limit or 1000)))
@@ -1330,209 +1587,7 @@ def _contract_build_delivery_page(contract: Contract, device_id: str = '', limit
         acks = [{'_id': _object_id_from_payload(x), 'version': _contract_object_version(x)} for x in objects if _object_id_from_payload(x)]
         return dict(legacy, _data_objects=objects, _acks=acks, protocol='paged_ack_v1', returned=len(objects), page_size=limit, scanned=len(objects), has_more=has_more, next_cursor=next_cursor, server_ms=round((time.perf_counter()-started)*1000, 2))
 
-    refs = sorted(_contract_class_refs(contract), key=_contract_ref_priority)
-    class_refs = [_contract_class_ref_string(ref) for ref in refs if _contract_class_ref_string(ref)]
-    class_json = class_refs[0] if len(class_refs) == 1 else ''
-    state = _contract_delta_cursor_decode(cursor, refs)
-    out = []
-    ack_meta = []
-    scanned = 0
-
-    # Install triggers lazily. This is a tiny DDL operation and does not scan rows.
-    for ref in refs:
-        _contract_ensure_change_tracking(ref)
-
-    # Priority preflight: every page checks never-ACKed operational objects before
-    # continuing a large catalog cursor. This is intentionally independent from
-    # ``state['ref']``. While a terminal is receiving 100k products, a newly
-    # generated batch/operation must be delivered on the very next HTTP request,
-    # not after the product cursor reaches the end. The bulk cursor itself is kept
-    # unchanged and resumes immediately after this mini-page is ACKed.
-    priority_out = []
-    priority_ack = []
-    priority_scanned = 0
-    for priority_ref in refs:
-        if _contract_ref_priority(priority_ref)[0] >= 10:
-            break
-        remaining = limit - len(priority_out)
-        if remaining <= 0:
-            break
-        priority_rows = _contract_unacked_storage_page(
-            contract, device_id, priority_ref, '', min(remaining, 1000)
-        )
-        priority_scanned += len(priority_rows)
-        for row in priority_rows:
-            priority_out.append(row['payload'])
-            priority_ack.append({
-                '_id': row['object_id'],
-                'version': str(row.get('version') or ''),
-            })
-            if len(priority_out) >= limit:
-                break
-        _contract_cooperate()
-
-    if priority_out:
-        resume_state = {
-            'v': 2,
-            'sig': _contract_refs_signature(refs),
-            'initialized': True,
-            'phase': 'changes',
-            'ref': 0,
-            'key': '',
-            'seqs': list(state.get('seqs') or [0 for _ in refs]),
-        }
-        elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
-        current_app.logger.info(
-            'CONTRACT_DELTA_PRIORITY uid=%s device=%s returned=%s scanned=%s bulk_phase=%s bulk_ref=%s ms=%s',
-            contract.uid, device_id, len(priority_out), priority_scanned,
-            state.get('phase'), state.get('ref'), elapsed_ms,
-        )
-        next_state = dict(state)
-        next_state['page'] = max(0, int(state.get('page') or 0)) + 1
-        resume_state['page'] = next_state['page']
-        return {
-            '_class': class_json or {},
-            '_data_objects': priority_out,
-            '_acks': priority_ack,
-            'protocol': 'paged_ack_v2',
-            'returned': len(priority_out),
-            'page_size': limit,
-            'scanned': priority_scanned,
-            # The bulk position is unchanged, but page is incremented so even
-            # older clients that guard against repeated opaque cursors can
-            # continue after ACKing a priority mini-page.
-            'has_more': True,
-            'next_cursor': _contract_cursor_encode(next_state),
-            'resume_cursor': _contract_cursor_encode(resume_state),
-            'priority_page': True,
-            'page_seq': next_state['page'],
-            'server_ms': elapsed_ms,
-        }
-
-    while len(out) < limit and state.get('phase') != 'done':
-        phase = str(state.get('phase') or '')
-        ref_index = int(state.get('ref') or 0)
-
-        # Do not make a new WMS task wait while the same HTTP response is filled
-        # with hundreds of catalog rows. Return the operational mini-page first;
-        # the next cursor continues with catalogs immediately after its ACK.
-        if out and phase in ('unacked', 'changes') and ref_index < len(refs):
-            if _contract_ref_priority(refs[ref_index])[0] >= 10:
-                break
-
-        if phase == 'unacked':
-            if ref_index >= len(refs):
-                state.update({'initialized': True, 'phase': 'changes', 'ref': 0, 'key': ''})
-                continue
-            ref = refs[ref_index]
-            # A fully acknowledged class is skipped with two COUNTs; no 100k row walk.
-            if not state.get('key'):
-                storage_count = _contract_storage_row_count(ref)
-                ack_count = _contract_ack_count_for_ref(contract.id, device_id, ref)
-                if storage_count > 0 and ack_count >= storage_count:
-                    state.update({'ref': ref_index + 1, 'key': ''})
-                    continue
-            remaining = limit - len(out)
-            rows = _contract_unacked_storage_page(
-                contract, device_id, ref, str(state.get('key') or ''), min(remaining, 1000)
-            )
-            scanned += len(rows)
-            if not rows:
-                state.update({'ref': ref_index + 1, 'key': ''})
-                continue
-            for row in rows:
-                state['key'] = row['scan_key']
-                out.append(row['payload'])
-                ack_meta.append({'_id': row['object_id'], 'version': str(row.get('version') or '')})
-                if len(out) >= limit:
-                    break
-            if len(rows) < min(remaining, 1000) and len(out) < limit:
-                state.update({'ref': ref_index + 1, 'key': ''})
-            continue
-
-        if phase == 'changes':
-            if ref_index >= len(refs):
-                state.update({'phase': 'push', 'ref': 0, 'key': ''})
-                continue
-            ref = refs[ref_index]
-            current_seq = int((state.get('seqs') or [0 for _ in refs])[ref_index] or 0)
-            remaining = max(1, limit - len(out))
-            # Never read beyond the remaining output capacity: advancing past a
-            # larger change window could otherwise skip rows when the page fills.
-            query_limit = min(1000, remaining)
-            rows, last_seq, scanned_rows = _contract_changed_storage_page(
-                ref, current_seq, query_limit
-            )
-            state['seqs'][ref_index] = max(current_seq, int(last_seq or 0))
-            scanned += int(scanned_rows or 0)
-            if not rows:
-                if scanned_rows < query_limit:
-                    state.update({'ref': ref_index + 1})
-                _contract_cooperate()
-                continue
-            ids = [row['object_id'] for row in rows]
-            ack_map = _contract_ack_map_for_ids(contract.id, device_id, ids)
-            overrides = _contract_pushed_override_ids(contract.id, ids)
-            for row in rows:
-                object_id = row['object_id']
-                version = str(row.get('version') or '')
-                if object_id in overrides or ack_map.get(object_id) == version:
-                    continue
-                out.append(row['payload'])
-                ack_meta.append({'_id': object_id, 'version': version})
-            if scanned_rows < query_limit and len(out) < limit:
-                state.update({'ref': ref_index + 1})
-            _contract_cooperate()
-            continue
-
-        if phase == 'push':
-            pushed = _contract_pushed_mismatch_page(contract, device_id, limit - len(out))
-            scanned += len(pushed)
-            if not pushed:
-                state['phase'] = 'done'
-                continue
-            for row in pushed:
-                out.append(row['payload'])
-                ack_meta.append({'_id': row['object_id'], 'version': str(row.get('version') or '')})
-            # The same query will return the next mismatches after this page is ACKed.
-            break
-
-        state['phase'] = 'done'
-
-    has_more = state.get('phase') != 'done'
-    if has_more:
-        state['page'] = max(0, int(state.get('page') or 0)) + 1
-    next_cursor = _contract_cursor_encode(state) if has_more else ''
-    resume_state = {
-        'v': 2,
-        'sig': _contract_refs_signature(refs),
-        'initialized': True,
-        'phase': 'changes',
-        'ref': 0,
-        'key': '',
-        'seqs': list(state.get('seqs') or [0 for _ in refs]),
-        'page': max(0, int(state.get('page') or 0)),
-    }
-    resume_cursor = _contract_cursor_encode(resume_state)
-    elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
-    current_app.logger.info(
-        'CONTRACT_DELTA uid=%s device=%s phase=%s returned=%s scanned=%s has_more=%s ms=%s',
-        contract.uid, device_id, state.get('phase'), len(out), scanned, has_more, elapsed_ms,
-    )
-    return {
-        '_class': class_json or {},
-        '_data_objects': out,
-        '_acks': ack_meta,
-        'protocol': 'paged_ack_v2',
-        'returned': len(out),
-        'page_size': limit,
-        'scanned': scanned,
-        'has_more': bool(has_more),
-        'next_cursor': next_cursor,
-        'resume_cursor': resume_cursor,
-        'page_seq': max(0, int(state.get('page') or 0)),
-        'server_ms': elapsed_ms,
-    }
+    return _registered_contract_delivery(contract, device_id, limit, cursor, started)
 
 
 def _contract_target_versions(contract: Contract, object_ids) -> dict:
@@ -1540,6 +1595,25 @@ def _contract_target_versions(contract: Contract, object_ids) -> dict:
     ids = list(dict.fromkeys(str(x).strip() for x in (object_ids or []) if str(x).strip()))
     versions = {}
     if not ids:
+        return versions
+    if _normalize_contract_source_type(getattr(contract, 'source_type', 'class')) == 'class':
+        for ref in _contract_class_refs(contract):
+            prefix = _contract_ref_prefix(ref)
+            ref_ids = [oid for oid in ids if oid.startswith(prefix)]
+            path = _contract_registered_storage_path(ref) if ref_ids else ''
+            if not path:
+                continue
+            conn = sqlite3.connect(path, timeout=15.0)
+            try:
+                if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='exchange_contract_ready'").fetchone():
+                    continue
+                for part in _contract_chunked(ref_ids):
+                    ids_sql = ','.join('?' for _ in part)
+                    versions.update(conn.execute(f'''SELECT object_id,version FROM exchange_contract_ready
+                        WHERE contract=? AND signature=? AND object_id IN ({ids_sql})''',
+                                                 (contract.uid, _contract_refs_signature([ref]), *part)).fetchall())
+            finally:
+                conn.close()
         return versions
 
     for part in _contract_chunked(ids):
@@ -1551,45 +1625,7 @@ def _contract_target_versions(contract: Contract, object_ids) -> dict:
         ).scalars().all()
         for row in rows:
             payload = row.payload_json if isinstance(row.payload_json, dict) else {}
-            if _normalize_contract_source_type(getattr(contract, 'source_type', 'class')) == 'class':
-                ref = _contract_payload_target_ref(payload)
-                payload = _contract_ensure_full_refs(_contract_flatten_payload(payload), ref) if ref else _contract_flatten_payload(payload)
             versions[str(row.object_id)] = _contract_object_version(payload) or str(row.object_version or '')
-
-    remaining = [x for x in ids if x not in versions]
-    if remaining and _normalize_contract_source_type(getattr(contract, 'source_type', 'class')) == 'class':
-        refs = _contract_class_refs(contract)
-        for ref in refs:
-            prefix = _contract_ref_prefix(ref)
-            ref_ids = [x for x in remaining if x.startswith(prefix)]
-            if not ref_ids:
-                continue
-            internal_ids = [_raw_id_part_for_contract(x) for x in ref_ids]
-            cfg_uid = str(ref.get('config_uid') or '').strip()
-            class_name = str(ref.get('class_name') or '').strip()
-            base_path = str(getattr(_nodes_mod, 'STORAGE_BASE_PATH', 'node_storage') or 'node_storage')
-            db_path = os.path.join(base_path, f'{class_name}_{cfg_uid}.sqlite')
-            if not os.path.isfile(db_path):
-                continue
-            conn = sqlite3.connect(db_path, timeout=15.0)
-            try:
-                table = _nodes_mod.Node._atomic_sqlite_table(conn)
-                qtable = '"' + str(table).replace('"', '""') + '"'
-                for part in _contract_chunked(internal_ids):
-                    marks = ','.join('?' for _ in part)
-                    for key, raw in conn.execute(f'SELECT key, value FROM {qtable} WHERE key IN ({marks})', part).fetchall():
-                        if isinstance(raw, memoryview):
-                            raw = raw.tobytes()
-                        try:
-                            record = pickle.loads(raw)
-                        except Exception:
-                            continue
-                        payload = _normalize_contract_object_for_class(record, ref)
-                        oid = _object_id_from_payload(payload)
-                        if oid:
-                            versions[str(oid)] = _contract_live_object_version(payload)
-            finally:
-                conn.close()
     return versions
 
 
@@ -1741,15 +1777,19 @@ def update_contract_api(contract_uid):
 
 def contract_download(contract_uid):
     request_started = time.perf_counter()
-    contract = _get_owned_contract_or_404(contract_uid)
+    contract = _get_download_contract_or_404(contract_uid)
 
-    device_id = str(request.args.get('device_id') or '').strip()
+    device_id = _contract_delivery_device(contract, str(request.args.get('device_id') or '').strip())
     try:
         limit = int(request.args.get('limit') or 1000)
     except Exception:
         limit = 1000
     cursor = str(request.args.get('cursor') or '').strip()
-    payload = _contract_build_delivery_page(contract, device_id=device_id, limit=limit, cursor=cursor)
+    try:
+        payload = _contract_build_delivery_page(contract, device_id=device_id, limit=limit, cursor=cursor)
+    except ValueError as exc:
+        current_app.logger.exception('Contract delivery failed for %s', contract_uid)
+        return jsonify(error=str(exc)), 422
     current_app.logger.info(
         'CONTRACT_HTTP uid=%s device=%s returned=%s has_more=%s total_ms=%.2f',
         contract_uid, device_id, payload.get('returned', 0), payload.get('has_more', False),
@@ -1759,16 +1799,16 @@ def contract_download(contract_uid):
 
 
 def contract_add_info(contract_uid):
-    contract = _get_owned_contract_or_404(contract_uid)
+    contract = _get_download_contract_or_404(contract_uid)
 
     return jsonify(_contract_add_payload(contract))
 
 
 def contract_ack(contract_uid):
-    contract = _get_owned_contract_or_404(contract_uid)
+    contract = _get_download_contract_or_404(contract_uid)
 
     data = request.get_json(silent=True) or {}
-    device_id = str(data.get('device_id') or request.args.get('device_id') or '').strip()
+    device_id = _contract_delivery_device(contract, str(data.get('device_id') or request.args.get('device_id') or '').strip())
     if not device_id:
         return jsonify({'error': 'device_id is required'}), 400
 
@@ -1854,6 +1894,7 @@ def _prepare_configuration_contract_nmaker(config, actor):
         for class_obj in list(config.classes or [])
         if bool(getattr(class_obj, 'include_in_contract', False))
         and str(getattr(class_obj, 'name', '') or '').strip()
+        and user_can_access_class(actor, str(config.uid), class_obj.name)
     ]
     if not selected:
         raise ValueError('No classes are marked for inclusion in the contract')
@@ -1963,11 +2004,18 @@ def contracts_prepare_config_nmaker(config_uid):
 
 def register(app, api_auth_required, login_required, dependencies):
     """Bind existing runtime services and register the original endpoints."""
-    global PUBLIC_API_BASE_URL, check_api_auth, user_can_access_config
+    global PUBLIC_API_BASE_URL, check_api_auth, user_can_access_config, user_can_access_class, user_can_access_node, _api_external_url
     global _build_runtime_parsed_config, _load_server_handlers_ns, _runtime_system_user_payload_for_request
+    global _eval_rls_rules, _generate_registration_handler, _run_contract_registration
+    _eval_rls_rules = dependencies['_eval_rls_rules']
+    _generate_registration_handler = dependencies.get('_generate_registration_handler')
+    _run_contract_registration = dependencies.get('_run_contract_registration')
     PUBLIC_API_BASE_URL = dependencies["PUBLIC_API_BASE_URL"]
     check_api_auth = dependencies["check_api_auth"]
     user_can_access_config = dependencies["user_can_access_config"]
+    user_can_access_class = dependencies.get("user_can_access_class", lambda actor, cfg, cls: user_can_access_config(actor, cfg))
+    user_can_access_node = dependencies.get("user_can_access_node", lambda actor, cfg, cls, uid, data: user_can_access_class(actor, cfg, cls))
+    _api_external_url = dependencies.get("_api_external_url", lambda endpoint, **values: url_for(endpoint, _external=True, **values))
     _build_runtime_parsed_config = dependencies["_build_runtime_parsed_config"]
     _load_server_handlers_ns = dependencies["_load_server_handlers_ns"]
     _runtime_system_user_payload_for_request = dependencies["_runtime_system_user_payload_for_request"]

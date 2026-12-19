@@ -1,0 +1,65 @@
+{% extends 'base.html' %}
+{% block content %}
+{% set ru = get_locale() != 'en' %}
+{% set tabs = [('general', 'Общие', 'General'), ('integrations', 'Интеграции', 'Integrations'), ('ai', 'ИИ', 'AI'), ('semantic', 'Семантический поиск', 'Semantic search'), ('jobs', 'Фоновые задачи', 'Background jobs'), ('performance', 'Производительность', 'Performance')] %}
+<div class="mx-auto" style="max-width: 1000px;">
+  <h2 class="mb-4">{{ 'Администрирование сервера' if ru else 'Server administration' }}</h2>
+  <ul class="nav nav-tabs mb-3">
+    {% for key, title_ru, title_en in tabs %}
+    <li class="nav-item"><a class="nav-link {{ 'active' if tab == key else '' }}" href="{{ url_for('server_administration', tab=key) }}">{{ title_ru if ru else title_en }}</a></li>
+    {% endfor %}
+  </ul>
+  <form method="post" action="{{ url_for('server_administration', tab=tab) }}" class="card card-body" autocomplete="off">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    {% if tab == 'general' %}
+      <label class="form-check form-switch mb-2">
+        <input type="checkbox" name="client_extensions_enabled" value="1" class="form-check-input" {% if client_extensions_enabled %}checked{% endif %}>
+        <span class="form-check-label">{{ 'Разрешить расширения клиента' if ru else 'Allow client extensions' }}</span>
+      </label>
+      <p class="text-muted small">{{ 'Настройка действует для всех аккаунтов и конфигураций на сервере. Сохранённые расширения доступны после повторного включения.' if ru else 'Applies to all accounts and configurations on this server. Saved extensions are available again when enabled.' }}</p>
+    {% elif tab == 'integrations' %}
+      <h5>S3</h5>
+      <p class="small text-muted">{{ 'Изменения вступят в силу после перезапуска сервера. Пустые endpoint и бакет отключают S3.' if ru else 'Changes take effect after server restart. An empty endpoint and bucket disable S3.' }}</p>
+      <div class="row g-3 mb-3">
+        {% for key, label in [('NODA_S3_ENDPOINT', 'Endpoint URL'), ('NODA_S3_BUCKET', 'Bucket'), ('AWS_REGION', 'Region')] %}
+          <div class="col-12 col-md-6"><label class="form-label" for="{{ key }}">{{ label }}</label><input id="{{ key }}" name="{{ key }}" class="form-control" value="{{ s3_settings[key] }}"></div>
+        {% endfor %}
+        <div class="col-md-6"><label class="form-label" for="NODA_S3_ADDRESSING_STYLE">{{ 'Способ адресации' if ru else 'Addressing style' }}</label>
+          <select class="form-select" id="NODA_S3_ADDRESSING_STYLE" name="NODA_S3_ADDRESSING_STYLE">{% for choice in ['auto','path','virtual'] %}<option {% if s3_settings.NODA_S3_ADDRESSING_STYLE == choice %}selected{% endif %}>{{ choice }}</option>{% endfor %}</select>
+        </div>
+        <div class="col-12"><hr><p class="small text-muted mb-1">{{ ('Ключи сохранены. Пустые поля сохраняют действующие ключи.' if s3_credentials_saved else 'Ключи берутся из окружения/профиля AWS, если здесь не заданы.') if ru else ('Keys are stored. Blank fields preserve them.' if s3_credentials_saved else 'AWS environment/profile credentials are used when no keys are entered.') }}</p></div>
+        <div class="col-md-6"><label for="access_key" class="form-label">Access Key ID</label><input class="form-control" id="access_key" name="access_key" autocomplete="new-password"></div>
+        <div class="col-md-6"><label for="secret_key" class="form-label">Secret Access Key</label><input type="password" class="form-control" id="secret_key" name="secret_key" autocomplete="new-password"></div>
+        <div class="col-md-6"><label for="session_token" class="form-label">Session Token ({{ 'необязательно' if ru else 'optional' }})</label><input type="password" class="form-control" id="session_token" name="session_token" autocomplete="new-password"></div>
+        <label class="form-check ms-3"><input type="checkbox" name="clear_credentials" value="1" class="form-check-input">{{ 'Вернуться к ключам из окружения AWS' if ru else 'Use AWS environment credentials again' }}</label>
+      </div>
+    {% else %}
+      {% if tab == 'ai' %}
+        <h5>nGenie</h5>
+        <div class="row g-3 mb-3">
+          <div class="col-md-6"><label class="form-label" for="default_provider">{{ 'Провайдер по умолчанию' if ru else 'Default provider' }}</label><select name="default_provider" id="default_provider" class="form-select"><option value="remote" {% if ai_settings.default == 'remote' %}selected{% endif %}>{{ 'Внешняя модель' if ru else 'External model' }}</option><option value="litertlm" {% if ai_settings.default == 'litertlm' %}selected{% endif %}>LiteRT-LM</option></select></div>
+          <div class="col-md-6"><label class="form-label" for="local_ref">{{ 'Локальная модель' if ru else 'Local model' }}</label><select name="local_ref" id="local_ref" class="form-select"><option value="">{{ 'Не выбрана' if ru else 'None' }}</option>{% for model in models %}<option value="{{ model.id }}/{{ model.version }}" {% if model.id == ai_settings.local_id and model.version == ai_settings.local_version %}selected{% endif %}>{{ model.name }} · {{ model.version }}</option>{% endfor %}</select></div>
+          <div class="col-md-6"><label class="form-label" for="remote_model">{{ 'Внешняя модель' if ru else 'External model' }}</label><input class="form-control" name="remote_model" id="remote_model" value="{{ ai_settings.remote_model }}" placeholder="{{ 'По умолчанию из llm_credentials' if ru else 'Default from llm_credentials' }}"></div>
+          <div class="col-md-6 d-flex align-items-end gap-2"><a href="{{ url_for('ai_engine.admin') }}" class="btn btn-outline-secondary">{{ _('AI repository') }}</a><button type="button" class="btn btn-outline-secondary" disabled>{{ 'Настройка llm_credentials' if ru else 'Configure llm_credentials' }}</button></div>
+          <div class="col-md-6"><label class="form-label" for="NGENIE_VISION_API_URL">Vision API URL</label><input class="form-control" id="NGENIE_VISION_API_URL" name="NGENIE_VISION_API_URL" value="{{ vision.NGENIE_VISION_API_URL }}"></div>
+          <div class="col-md-6"><label class="form-label" for="NGENIE_VISION_MODEL">Vision model</label><input class="form-control" id="NGENIE_VISION_MODEL" name="NGENIE_VISION_MODEL" value="{{ vision.NGENIE_VISION_MODEL }}"></div>
+        </div>
+        <hr>
+      {% elif tab == 'jobs' %}
+        <p class="text-muted small">{{ 'Настройки вступят в силу после перезапуска сервера.' if ru else 'Settings take effect after server restart.' }}</p>
+        <div class="mb-3"><label class="form-label" for="NODA_BACKGROUND_MODE">{{ 'Режим выполнения' if ru else 'Execution mode' }}</label><select class="form-select" id="NODA_BACKGROUND_MODE" name="NODA_BACKGROUND_MODE"><option value="process" {% if background_mode == 'process' %}selected{% endif %}>{{ 'Процессы' if ru else 'Processes' }}</option><option value="thread" {% if background_mode == 'thread' %}selected{% endif %}>{{ 'Потоки' if ru else 'Threads' }}</option></select></div>
+      {% endif %}
+      <p class="small text-muted">{{ 'Очистите числовое поле, чтобы использовать переменную окружения или стандартное значение.' if ru else 'Clear a numeric field to use the environment or built-in default.' }}</p>
+      <div class="row g-3 mb-3">
+      {% for key, title_ru, title_en, default, low, high in fields %}
+        <div class="col-md-6"><label for="{{ key }}" class="form-label">{{ title_ru if ru else title_en }}</label><input type="number" class="form-control" id="{{ key }}" name="{{ key }}" min="{{ low }}" max="{{ high }}" value="{{ numbers[key] }}"></div>
+      {% endfor %}
+      </div>
+      {% if tab == 'semantic' %}
+        <label class="form-check form-switch mb-3"><input class="form-check-input" type="checkbox" name="preload" value="1" {% if preload %}checked{% endif %}>{{ 'Предварительно загружать модели при старте' if ru else 'Preload models at startup' }}</label>
+      {% endif %}
+    {% endif %}
+    <div><button class="btn btn-primary" type="submit">{{ _('Save') }}</button></div>
+  </form>
+</div>
+{% endblock %}

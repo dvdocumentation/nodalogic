@@ -1,4 +1,12 @@
     {% set apk_releases = [
+        {'date': '18.12.2026', 'version': '5.90.17', 'beta': true,
+         'url': 'https://drive.google.com/file/d/1CE_5L6rNd6SVNTBuHYxIkD6biN9NHo_7/view?usp=sharing',
+         'description_ru': 'Улучшенное управление пользователями.',
+         'description_en': 'Improved user management.'},
+        {'date': '15.12.2026', 'version': '5.90.07',
+         'url': 'https://drive.google.com/file/d/1zRNO9X21exC7q5WM6uRYEhMdxhc3jkFm/view?usp=sharing',
+         'description_ru': 'Доработки QuanLedger, индекс по дате с отбором, новые элементы ToggleButtons и Period, новый дизайн.',
+         'description_en': 'QuanLedger improvements, date index with filtering, new ToggleButtons and Period controls, and a new design.'},
         {'date': '10.12.2026', 'version': '5.90.00',
          'url': 'https://drive.google.com/file/d/1eTfIjUGJiH48_bRB8OVQ3BgBwSHg5tkq/view?usp=sharing',
          'description_ru': 'Поддержка локальных моделей, QuantLedger на мобильном устройстве, нативная синхронизация изображений через сервер.',
@@ -53,7 +61,7 @@
                             <div class="apk-meta">
                                 <time class="apk-date">{{ release.date }}</time>
                                 <span class="apk-version">v{{ release.version }}</span>
-                                {% if beta_release %}<span class="apk-beta">BETA</span>{% endif %}
+                                {% if release.beta|default(false) or beta_release %}<span class="apk-beta">BETA</span>{% endif %}
                             </div>
                             {% if release_description %}<p class="apk-description">{{ release_description }}</p>{% endif %}
                         </div>

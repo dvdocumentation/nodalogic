@@ -10,7 +10,6 @@
     </div>
     <div class="d-flex gap-2">
       {% if can_manage_users %}
-      <a class="btn btn-outline-primary" href="{{ url_for('users_manage') }}"><i class="bi bi-people"></i> {{ _('Users') }}</a>
       {% endif %}
       <a class="btn btn-outline-secondary" href="{{ url_for('choose_mode') }}">{{ _('Mode') }}</a>
     </div>

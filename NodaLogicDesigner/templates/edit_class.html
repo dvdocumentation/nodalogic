@@ -81,7 +81,7 @@
         <div class="tab-pane fade show active" id="general" role="tabpanel">
           <div class="mb-3">
             <label for="className" class="form-label">{{ _('Class name') }}</label>
-            <input type="text" class="form-control" id="className" name="name"
+            <input type="text" class="form-control" id="className" name="name" {% if class_obj.system_user_source %}readonly{% endif %}
                    value="{{ class_obj.name }}"
                    pattern="[a-zA-Z_][a-zA-Z0-9_]*"
                    title="{{ _('A class name must begin with a letter or underscore and contain only letters, numbers, and underscores.') }}"
@@ -127,7 +127,8 @@
 
           <div class="mb-3">
             <label for="classType" class="form-label">{{ _('Class type') }}</label>
-            <select class="form-select" id="classType" name="class_type">
+            {% if class_obj.system_user_source %}<input type="text" class="form-control" value="{{ _('System user') }}" readonly>{% endif %}
+            <select class="form-select {% if class_obj.system_user_source %}d-none{% endif %}" id="classType" name="class_type">
               <option value="">{{ _('-- Not specified --') }}</option>
               {% for type_id, type_label in resource_spec_types.items() %}
               <option value="{{ type_id }}" {% if class_obj.class_type == type_id %}selected{% endif %}>{{ type_label }}</option>
@@ -145,6 +146,7 @@
 
           <div class="mb-3" id="dataNodeStructureFields" style="display:none;">
             <label for="dataStructure" class="form-label">{{ _('Data structure') }}</label>
+            {% if class_obj.system_user_source %}<div class="form-text">{{ _('System fields _id, name and login are read-only. Define additional application fields here.') }}</div>{% endif %}
             <div class="mb-2 d-flex flex-wrap gap-1">
               <button type="button" class="btn btn-sm btn-purple text-white" onclick="openMarkupWizard('dataStructure', 'structure')">{{ _('Wizard') }}</button>
             </div>

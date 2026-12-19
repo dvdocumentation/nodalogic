@@ -57,7 +57,7 @@ from flask import (
 )
 from flask_login import current_user, login_required, login_user, logout_user
 from sqlalchemy import select, text
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import load_only, selectinload
 import sqlalchemy as sa
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
@@ -495,12 +495,38 @@ def _hidden_config_endpoint_allowed_for_solution(endpoint, config) -> bool:
     )
 
 
-def _ngenie_code_owned_config_by_uid(uid):
+def _designer_config_access_clause():
+    user_id = current_user.id
+    granted_ids = select(UserConfigAccess.config_id).where(UserConfigAccess.user_id == user_id)
+    return sa.or_(
+        Configuration.user_id == user_id,
+        sa.and_(
+            Configuration.id.in_(granted_ids),
+            sa.or_(Configuration.is_system == False, Configuration.is_system.is_(None)),
+            _designer_visible_configuration_clause(),
+        ),
+    )
+
+
+def _designer_can_access_config(config):
+    if config is None or not getattr(current_user, 'is_authenticated', False) or not current_user.can_designer:
+        return False
+    if config.user_id == current_user.id:
+        return True
+    if config.is_system or config.designer_hidden:
+        return False
+    return db.session.scalar(select(UserConfigAccess.id).where(
+        UserConfigAccess.user_id == current_user.id,
+        UserConfigAccess.config_id == config.id,
+    ).limit(1)) is not None
+
+
+def _designer_config_by_uid(uid):
     uid = str(uid or '').strip()
     if not uid or not getattr(current_user, 'is_authenticated', False):
         return None
     return db.session.execute(
-        select(Configuration).where(Configuration.uid == uid, Configuration.user_id == current_user.id)
+        select(Configuration).where(Configuration.uid == uid, _designer_config_access_clause())
     ).scalar_one_or_none()
 
 
@@ -511,49 +537,49 @@ def _ngenie_code_config_from_route_kwargs(kwargs):
 
     uid = kwargs.get('uid') or kwargs.get('config_uid')
     if uid:
-        cfg = _ngenie_code_owned_config_by_uid(uid)
+        cfg = _designer_config_by_uid(uid)
         if cfg is not None:
             return cfg
 
     class_id = kwargs.get('class_id')
     if class_id is not None:
         obj = db.session.get(ConfigClass, class_id)
-        if obj is not None and obj.config and obj.config.user_id == current_user.id:
+        if obj is not None and _designer_can_access_config(obj.config):
             return obj.config
 
     method_id = kwargs.get('method_id')
     if method_id is not None:
         obj = db.session.get(ClassMethod, method_id)
         cfg = getattr(getattr(obj, 'class_obj', None), 'config', None) if obj is not None else None
-        if cfg is not None and cfg.user_id == current_user.id:
+        if _designer_can_access_config(cfg):
             return cfg
 
     dataset_id = kwargs.get('dataset_id')
     if dataset_id is not None:
         obj = db.session.get(Dataset, dataset_id)
         cfg = getattr(obj, 'config', None) if obj is not None else None
-        if cfg is not None and cfg.user_id == current_user.id:
+        if _designer_can_access_config(cfg):
             return cfg
 
     section_id = kwargs.get('section_id')
     if section_id is not None:
         obj = db.session.get(ConfigSection, section_id)
         cfg = getattr(obj, 'config', None) if obj is not None else None
-        if cfg is not None and cfg.user_id == current_user.id:
+        if _designer_can_access_config(cfg):
             return cfg
 
     server_id = kwargs.get('server_id')
     if server_id is not None:
         obj = db.session.get(Server, server_id)
         cfg = getattr(obj, 'config', None) if obj is not None else None
-        if cfg is not None and cfg.user_id == current_user.id:
+        if _designer_can_access_config(cfg):
             return cfg
 
     alias_id = kwargs.get('alias_id')
     if alias_id is not None:
         obj = db.session.get(RoomAlias, alias_id)
         cfg = getattr(obj, 'config', None) if obj is not None else None
-        if cfg is not None and cfg.user_id == current_user.id:
+        if _designer_can_access_config(cfg):
             return cfg
 
     return None
@@ -1464,7 +1490,8 @@ def get_s3_text_upload_url():
         },
         ExpiresIn=600,
     )
-    public_url = f"{S3_ENDPOINT}/{S3_BUCKET}/{object_key}"
+    from server_settings import s3_public_url
+    public_url = s3_public_url(S3_ENDPOINT, S3_BUCKET, object_key)
 
     return jsonify({
         "ok": True,
@@ -1637,7 +1664,8 @@ def _save_python_text_to_s3_via_upload_url(text_value: str, *, filename: str = "
     if resp.status_code < 200 or resp.status_code >= 300:
         raise RuntimeError(f"S3 upload failed: HTTP {resp.status_code}: {resp.text[:500]}")
 
-    public_url = f"{S3_ENDPOINT}/{S3_BUCKET}/{object_key}"
+    from server_settings import s3_public_url
+    public_url = s3_public_url(S3_ENDPOINT, S3_BUCKET, object_key)
 
     # The old URL may be reused by runtime/editor cache. Drop both old and new cache entries.
     try:
@@ -1832,7 +1860,7 @@ def delete_config(uid):
 def upload_handlers(uid):
     config = db.session.scalars(
         select(Configuration)
-        .where(Configuration.uid == uid, Configuration.user_id == current_user.id)
+        .where(Configuration.uid == uid, _designer_config_access_clause())
     ).first()
     
     if not config:
@@ -1979,7 +2007,7 @@ def sync_classes_from_android_handlers(config):
 def clear_handlers(uid):
     config = db.session.scalars(
         select(Configuration)
-        .where(Configuration.uid == uid, Configuration.user_id == current_user.id)
+        .where(Configuration.uid == uid, _designer_config_access_clause())
     ).first()
     
     if config:
@@ -1996,7 +2024,7 @@ def clear_handlers(uid):
 def download_handlers(uid):
     config = db.session.scalars(
         select(Configuration)
-        .where(Configuration.uid == uid, Configuration.user_id == current_user.id)
+        .where(Configuration.uid == uid, _designer_config_access_clause())
     ).first()
     
     if not config or not config.nodes_handlers:
@@ -2053,11 +2081,12 @@ def method_exists_in_code(module_code, class_name, method_name):
         return False
 
 @_routes.route('/get-config-methods')
+@login_required
 def get_config_methods():
     config_uid = request.args.get('config_uid')
     config = Configuration.query.filter_by(uid=config_uid).first()
 
-    if not config:
+    if not _designer_can_access_config(config):
         return jsonify({"methods": []})
 
     methods = []
@@ -2083,7 +2112,7 @@ def get_config_methods():
 @login_required
 def add_config_event(config_uid):
     config = Configuration.query.filter_by(uid=config_uid).first()
-    if not config or config.user_id != current_user.id:
+    if not config or not _designer_can_access_config(config):
         return jsonify({"status": "error", "message": "Configuration not found"})
     
     event_name = request.form.get('event_name')
@@ -3141,7 +3170,7 @@ def layout_wizard():
 @login_required
 def edit_config_event(config_uid):
     config = Configuration.query.filter_by(uid=config_uid).first()
-    if not config or config.user_id != current_user.id:
+    if not config or not _designer_can_access_config(config):
         return jsonify({"status": "error", "message": "Configuration not found"})
     
     old_event_name = request.form.get('old_event_name')
@@ -3213,7 +3242,7 @@ def edit_config_event(config_uid):
 @login_required
 def delete_config_event(config_uid):
     config = Configuration.query.filter_by(uid=config_uid).first()
-    if not config or config.user_id != current_user.id:
+    if not config or not _designer_can_access_config(config):
         return jsonify({"status": "error", "message": "Configuration not found"})
     
     event_name = request.form.get('event_name')
@@ -3237,11 +3266,12 @@ def delete_config_event(config_uid):
     })
 
 @_routes.route('/get-config-event-json')
+@login_required
 def get_config_event_json():
     event_id = request.args.get('event_id')
     event = ConfigEvent.query.get(event_id)
     
-    if not event:
+    if not event or not _designer_can_access_config(event.config):
         return jsonify({})
     
     return jsonify({
@@ -3338,7 +3368,7 @@ def _add_timer_actions(timer, actions):
 @login_required
 def add_config_timer(config_uid):
     config = Configuration.query.filter_by(uid=config_uid).first()
-    if not config or config.user_id != current_user.id:
+    if not config or not _designer_can_access_config(config):
         return jsonify({"status": "error", "message": "Configuration not found"})
 
     timer_id = (request.form.get('timer_id') or '').strip()
@@ -3391,7 +3421,7 @@ def add_config_timer(config_uid):
 @login_required
 def edit_config_timer(config_uid):
     config = Configuration.query.filter_by(uid=config_uid).first()
-    if not config or config.user_id != current_user.id:
+    if not config or not _designer_can_access_config(config):
         return jsonify({"status": "error", "message": "Configuration not found"})
 
     old_timer_id = (request.form.get('old_timer_id') or '').strip()
@@ -3452,7 +3482,7 @@ def edit_config_timer(config_uid):
 @login_required
 def delete_config_timer(config_uid):
     config = Configuration.query.filter_by(uid=config_uid).first()
-    if not config or config.user_id != current_user.id:
+    if not config or not _designer_can_access_config(config):
         return jsonify({"status": "error", "message": "Configuration not found"})
 
     timer_id = (request.form.get('timer_id') or '').strip()
@@ -3471,10 +3501,11 @@ def delete_config_timer(config_uid):
 
 
 @_routes.route('/get-config-timer-json')
+@login_required
 def get_config_timer_json():
     timer_pk = request.args.get('timer_id')
     timer = ConfigTimer.query.get(timer_pk)
-    if not timer:
+    if not timer or not _designer_can_access_config(timer.config):
         return jsonify({})
     return jsonify(timer.to_dict() if hasattr(timer, 'to_dict') else {})
 
@@ -3483,7 +3514,7 @@ def get_config_timer_json():
 @login_required
 def save_common_layouts(config_uid):
     config = Configuration.query.filter_by(uid=config_uid).first()
-    if not config or config.user_id != current_user.id:
+    if not config or not _designer_can_access_config(config):
         return jsonify({"status": "error", "message": "Configuration not found"}), 404
 
     layouts = None
@@ -3580,7 +3611,7 @@ def extract_functions_from_handlers(handlers_code):
 def edit_config(uid):
     config = db.session.scalars(
         select(Configuration)
-        .where(Configuration.uid == uid, Configuration.user_id == current_user.id)
+        .where(Configuration.uid == uid, _designer_config_access_clause())
     ).first()
     
     if not config:
@@ -3665,7 +3696,7 @@ def edit_config(uid):
         flash(_('Configuration saved'), 'success')
         return redirect(url_for('dashboard'))
     
-    rooms = Room.query.filter_by(user_id=current_user.id).order_by(Room.name.asc()).all()
+    rooms = Room.query.filter_by(user_id=config.user_id).order_by(Room.name.asc()).all()
     ui_tpl_buttons, ui_tpl_map = get_ui_component_templates()
     return render_template('edit_config.html',
                            config=config,
@@ -3684,8 +3715,10 @@ def edit_config(uid):
 def add_class(config_uid):
     config = db.session.execute(
         select(Configuration)
-        .where(Configuration.uid == config_uid, Configuration.user_id == current_user.id)
+        .where(Configuration.uid == config_uid, _designer_config_access_clause())
     ).scalar_one_or_none()
+    if not config:
+        abort(404)
     
     name = request.form.get('name')
     if name:
@@ -3732,6 +3765,8 @@ def delete_class(class_id):
     class_obj = db.session.get(ConfigClass, class_id)
     if not class_obj:
         abort(404)
+    if not _designer_can_access_config(class_obj.config):
+        abort(403)
 
     cfg = class_obj.config
     config_uid = cfg.uid
@@ -3835,7 +3870,7 @@ def edit_class(class_id):
         abort(404)
     
     
-    if class_obj.config.user_id != current_user.id:
+    if not _designer_can_access_config(class_obj.config):
         abort(403)
     
     if request.method == 'POST':
@@ -3845,8 +3880,15 @@ def edit_class(class_id):
         # the indexed value itself did not change.  We use this snapshot below
         # to rebuild only indexes whose physical definition changed.
         previous_indexes_for_rebuild = deepcopy(getattr(class_obj, 'indexes_json', None) or [])
+        if class_obj.system_user_source:
+            from system_user_directory import validate_schema
+            try:
+                validate_schema(request.form.get('data_structure') or '')
+            except ValueError as exc:
+                flash(str(exc), 'error')
+                return redirect(request.path)
 
-        class_obj.name = request.form.get('name')
+        class_obj.name = '_User' if class_obj.system_user_source else request.form.get('name')
         # Display tab
         class_obj.display_name = request.form.get('display_name')
         class_obj.record_view = request.form.get('record_view') or ''
@@ -3988,6 +4030,14 @@ def edit_class(class_id):
 
         class_obj.has_storage = 'has_storage' in request.form
         requested_type = (request.form.get('class_type') or '').strip()
+        if class_obj.system_user_source:
+            requested_type = 'data_node'
+            class_obj.has_storage = True
+            class_obj.hierarchy_enabled = False
+            class_obj.allow_client_extensions = False
+            class_obj.include_in_contract = False
+            class_obj.migration_register_on_save = False
+            class_obj.migration_register_command = False
         if requested_type == 'resource_binding' and any(
             other.id != class_obj.id and other.class_type == 'resource_binding'
             for other in (class_obj.config.classes or [])
@@ -4104,7 +4154,7 @@ def edit_class(class_id):
         active_tab = request.form.get("active_tab", request.args.get('tab', 'classes'))
         return redirect(url_for('edit_class', class_id=class_obj.id, tab=active_tab))
 
-    rooms = Room.query.filter_by(user_id=current_user.id).order_by(Room.name.asc()).all()
+    rooms = Room.query.filter_by(user_id=class_obj.config.user_id).order_by(Room.name.asc()).all()
     room_aliases = RoomAlias.query.filter_by(config_id=class_obj.config_id).order_by(RoomAlias.alias.asc()).all()
 
     ui_tpl_buttons, ui_tpl_map = get_ui_component_templates()
@@ -4131,7 +4181,7 @@ def rebuild_class_indexes(class_id):
     class_obj = db.session.get(ConfigClass, class_id)
     if not class_obj:
         abort(404)
-    if class_obj.config.user_id != current_user.id:
+    if not _designer_can_access_config(class_obj.config):
         abort(403)
 
     payload = request.get_json(silent=True) or {}
@@ -4248,7 +4298,7 @@ def print_form_template_preview(class_id):
     class_obj = db.session.get(ConfigClass, class_id)
     if not class_obj:
         abort(404)
-    if class_obj.config.user_id != current_user.id:
+    if not _designer_can_access_config(class_obj.config):
         abort(403)
     payload = request.get_json(silent=True) or {}
     template_text = payload.get('template') or ''
@@ -4266,6 +4316,8 @@ def add_method(class_id):
     class_obj = db.session.get(ConfigClass, class_id)
     if not class_obj:
         abort(404)
+    if not _designer_can_access_config(class_obj.config):
+        abort(403)
 
     method_name = request.form['name']    
     
@@ -4327,6 +4379,8 @@ def delete_method(method_id):
     method = db.session.get(ClassMethod, method_id)
     if not method:
         abort(404)
+    if not _designer_can_access_config(method.class_obj.config):
+        abort(403)
     
     class_id = method.class_id
     config = method.class_obj.config
@@ -4350,7 +4404,7 @@ def edit_method(method_id):
         abort(404)
     
     
-    if method.class_obj.config.user_id != current_user.id:
+    if not _designer_can_access_config(method.class_obj.config):
         abort(403)
     
     if request.method == 'POST':
@@ -4379,7 +4433,7 @@ def edit_method(method_id):
 @login_required
 def add_event(class_id):
     class_obj = db.session.get(ConfigClass, class_id)
-    if not class_obj or class_obj.config.user_id != current_user.id:
+    if not class_obj or not _designer_can_access_config(class_obj.config):
         abort(403)
 
     event_name = request.form.get('event_name','').strip()
@@ -4458,7 +4512,7 @@ def add_event(class_id):
 @login_required
 def edit_event(class_id):
     class_obj = db.session.get(ConfigClass, class_id)
-    if not class_obj or class_obj.config.user_id != current_user.id:
+    if not class_obj or not _designer_can_access_config(class_obj.config):
         abort(403)
 
     old_event = request.form.get('old_event_name','')
@@ -4547,7 +4601,7 @@ def edit_event(class_id):
 @login_required
 def delete_event(class_id):
     class_obj = db.session.get(ConfigClass, class_id)
-    if not class_obj or class_obj.config.user_id != current_user.id:
+    if not class_obj or not _designer_can_access_config(class_obj.config):
         abort(403)
 
     event_name = request.form.get('event_name','')
@@ -4613,11 +4667,26 @@ def create_config():
 def create_class(config_uid):
     config = db.session.scalars(
         select(Configuration)
-        .where(Configuration.uid == config_uid, Configuration.user_id == current_user.id)
+        .where(Configuration.uid == config_uid, _designer_config_access_clause())
     ).first()
     
     if not config:
         abort(404)
+
+    if request.form.get('class_type') == 'system_user':
+        if any(c.name == '_User' for c in config.classes):
+            flash(_('Class with this name already exists'), 'danger')
+            return redirect(url_for('edit_config', uid=config_uid, tab='classes'))
+        new_class = ConfigClass(
+            name='_User', display_name=_('System user'), config_id=config.id,
+            class_type='data_node', system_user_source=True, has_storage=True,
+            use_standard_commands=True, allow_client_extensions=False,
+            record_view='{name}',
+        )
+        db.session.add(new_class)
+        config.last_modified = datetime.now()
+        db.session.commit()
+        return redirect(url_for('edit_class', class_id=new_class.id))
     
     
     class_name = request.form.get('name')
@@ -4751,7 +4820,7 @@ def export_class_json(class_id):
     class_obj = db.session.get(ConfigClass, class_id)
     if not class_obj:
         abort(404)
-    if class_obj.config.user_id != current_user.id:
+    if not _designer_can_access_config(class_obj.config):
         abort(403)
     if _config_is_ngenie_code_locked(class_obj.config):
         abort(403, description=_ngenie_code_forbid_message())
@@ -4765,7 +4834,7 @@ def export_class_json(class_id):
 @login_required
 def export_config(uid):
     config = db.session.execute(
-        select(Configuration).where(Configuration.uid == uid, Configuration.user_id == current_user.id)
+        select(Configuration).where(Configuration.uid == uid, _designer_config_access_clause())
     ).scalar_one_or_none()
     
     if not config:
@@ -4856,6 +4925,8 @@ def export_config(uid):
                 'indexes': getattr(c, 'indexes_json', None) or [],
 
                 'class_type': c.class_type,
+
+                "system_user_source": bool(getattr(c, "system_user_source", False)),
                 'projection_type': getattr(c, 'projection_type', '') or '',
                 'projection_kanban_columns': getattr(c, 'projection_kanban_columns', '') or '',
                 'print_template_type': getattr(c, 'print_template_type', '') or 'html_jinja',
@@ -5221,6 +5292,7 @@ def import_config_new():
                 indexes_json=_normalize_imported_indexes(class_data.get('indexes', class_data.get('indexes_json', class_data.get('indexesJson', []))) or []),
 
                 class_type=class_data.get('class_type', ''),
+                system_user_source=(class_data.get('name') == '_User' and bool(class_data.get('system_user_source', False))),
                 projection_type=class_data.get('projection_type', ''),
                 projection_kanban_columns=class_data.get('projection_kanban_columns', ''),
                 print_template_type=class_data.get('print_template_type', class_data.get('printTemplateType', 'html_jinja')),
@@ -5623,6 +5695,7 @@ def apply_full_config_from_json(config, data):
                 indexes_json=_normalize_imported_indexes(class_data.get('indexes', class_data.get('indexes_json', class_data.get('indexesJson', []))) or []),
 
                 class_type=class_data.get('class_type', ''),
+                system_user_source=(class_data.get('name') == '_User' and bool(class_data.get('system_user_source', False))),
                 projection_type=class_data.get('projection_type', ''),
                 projection_kanban_columns=class_data.get('projection_kanban_columns', ''),
                 print_template_type=class_data.get('print_template_type', class_data.get('printTemplateType', 'html_jinja')),
@@ -5859,7 +5932,7 @@ def apply_full_config_from_json(config, data):
 @login_required
 def import_config(uid):
     config = db.session.execute(
-        select(Configuration).where(Configuration.uid == uid, Configuration.user_id == current_user.id)
+        select(Configuration).where(Configuration.uid == uid, _designer_config_access_clause())
     ).scalar_one_or_none()
     
     if not config:
@@ -9273,7 +9346,7 @@ def _ngenie_handler_syntax_only_errors(errors) -> bool:
 @_routes.route('/config/<uid>/ai-generate', methods=['POST'])
 @login_required
 def ai_generate(uid):
-    config = db.session.execute(select(Configuration).where(Configuration.uid == uid, Configuration.user_id == current_user.id)).scalar_one_or_none()
+    config = db.session.execute(select(Configuration).where(Configuration.uid == uid, _designer_config_access_clause())).scalar_one_or_none()
     if not config:
         abort(404)
 
@@ -9669,7 +9742,7 @@ def ai_generate(uid):
 @login_required
 def ngenie_code_chat(uid):
     config = db.session.execute(
-        select(Configuration).where(Configuration.uid == uid, Configuration.user_id == current_user.id)
+        select(Configuration).where(Configuration.uid == uid, _designer_config_access_clause())
     ).scalar_one_or_none()
     if not config:
         abort(404)
@@ -9732,7 +9805,7 @@ def ngenie_code_chat(uid):
 @login_required
 def ngenie_code_chat_add(uid):
     config = db.session.execute(
-        select(Configuration).where(Configuration.uid == uid, Configuration.user_id == current_user.id)
+        select(Configuration).where(Configuration.uid == uid, _designer_config_access_clause())
     ).scalar_one_or_none()
     if not config:
         abort(404)
@@ -9768,7 +9841,7 @@ def ngenie_code_question_answers(uid):
     backend replays plan.py and continues with the next DSL statement.
     """
     config = db.session.execute(
-        select(Configuration).where(Configuration.uid == uid, Configuration.user_id == current_user.id)
+        select(Configuration).where(Configuration.uid == uid, _designer_config_access_clause())
     ).scalar_one_or_none()
     if not config:
         abort(404)
@@ -9854,7 +9927,7 @@ def ngenie_code_question_answers(uid):
 @login_required
 def ngenie_code_chat_new(uid):
     config = db.session.execute(
-        select(Configuration).where(Configuration.uid == uid, Configuration.user_id == current_user.id)
+        select(Configuration).where(Configuration.uid == uid, _designer_config_access_clause())
     ).scalar_one_or_none()
     if not config:
         abort(404)
@@ -9902,7 +9975,7 @@ def ngenie_code_debug_file(filename):
 @login_required
 def ngenie_code_document(uid, kind):
     config = db.session.execute(
-        select(Configuration).where(Configuration.uid == uid, Configuration.user_id == current_user.id)
+        select(Configuration).where(Configuration.uid == uid, _designer_config_access_clause())
     ).scalar_one_or_none()
     if not config:
         abort(404)
@@ -9933,7 +10006,7 @@ def ngenie_code_write_instruction(uid):
     if not _ngenie_code_available():
         return jsonify({"status": "error", "message": "nGenie Code module is not available"}), 404
     config = db.session.execute(
-        select(Configuration).where(Configuration.uid == uid, Configuration.user_id == current_user.id)
+        select(Configuration).where(Configuration.uid == uid, _designer_config_access_clause())
     ).scalar_one_or_none()
     if not config:
         abort(404)
@@ -9967,7 +10040,7 @@ def ngenie_code_generate_example(uid):
     if not _ngenie_code_available():
         return jsonify({"status": "error", "message": "nGenie Code module is not available"}), 404
     config = db.session.execute(
-        select(Configuration).where(Configuration.uid == uid, Configuration.user_id == current_user.id)
+        select(Configuration).where(Configuration.uid == uid, _designer_config_access_clause())
     ).scalar_one_or_none()
     if not config:
         abort(404)
@@ -10004,7 +10077,7 @@ def ai_generate_layout(uid):
     config = db.session.execute(
         select(Configuration).where(
             Configuration.uid == uid,
-            Configuration.user_id == current_user.id
+            _designer_config_access_clause()
         )
     ).scalar_one_or_none()
 
@@ -10094,7 +10167,7 @@ def get_method_body():
     engine = request.args.get('engine')
     
     class_obj = db.session.get(ConfigClass, class_id)
-    if not class_obj or class_obj.config.user_id != current_user.id:
+    if not class_obj or not _designer_can_access_config(class_obj.config):
         abort(404)
     
     
@@ -10179,7 +10252,7 @@ def ensure_class_stub_in_module(module_code: str, class_name: str) -> str:
 @login_required
 def save_method(method_id):
     method = db.session.get(ClassMethod, method_id)
-    if not method or method.class_obj.config.user_id != current_user.id:
+    if not method or not _designer_can_access_config(method.class_obj.config):
         abort(404)
     
     method.name = request.form['name']
@@ -10260,7 +10333,7 @@ def save_method(method_id):
 @_routes.route('/update-config/<uid>', methods=['POST'])
 @login_required
 def update_config(uid):
-    config = Configuration.query.filter_by(uid=uid, user_id=current_user.id).first_or_404()
+    config = Configuration.query.filter(Configuration.uid == uid, _designer_config_access_clause()).first_or_404()
     if _config_is_ngenie_code_locked(config):
         abort(403, description=_ngenie_code_forbid_message())
     
@@ -10306,7 +10379,7 @@ def update_config(uid):
 def update_handlers_code(uid):
     config = db.session.scalars(
         select(Configuration)
-        .where(Configuration.uid == uid, Configuration.user_id == current_user.id)
+        .where(Configuration.uid == uid, _designer_config_access_clause())
     ).first()
     
     if not config:
@@ -10374,7 +10447,7 @@ def get_dataset_json():
     dataset_id = request.args.get('dataset_id')
     dataset = db.session.get(Dataset, dataset_id)
     
-    if not dataset or dataset.config.user_id != current_user.id:
+    if not dataset or not _designer_can_access_config(dataset.config):
         abort(404)
     
     return jsonify({
@@ -10390,7 +10463,7 @@ def get_dataset_json():
 def add_dataset(config_uid):
     config = db.session.scalars(
         select(Configuration)
-        .where(Configuration.uid == config_uid, Configuration.user_id == current_user.id)
+        .where(Configuration.uid == config_uid, _designer_config_access_clause())
     ).first()
     
     if not config:
@@ -10429,7 +10502,7 @@ def get_section_json():
     section_id = request.args.get('section_id')
     section = db.session.get(ConfigSection, section_id)
     
-    if not section or section.config.user_id != current_user.id:
+    if not section or not _designer_can_access_config(section.config):
         abort(404)
     
     return jsonify({
@@ -10450,7 +10523,7 @@ def get_section_json():
 @login_required
 def edit_dataset(dataset_id):
     dataset = db.session.get(Dataset, dataset_id)
-    if not dataset or dataset.config.user_id != current_user.id:
+    if not dataset or not _designer_can_access_config(dataset.config):
         abort(404)
 
     if request.method == 'POST':
@@ -10471,7 +10544,7 @@ def edit_dataset(dataset_id):
 @login_required
 def update_dataset(dataset_id):
     dataset = db.session.get(Dataset, dataset_id)
-    if not dataset or dataset.config.user_id != current_user.id:
+    if not dataset or not _designer_can_access_config(dataset.config):
         abort(404)
 
     # Getting the active tab from the form
@@ -10499,7 +10572,7 @@ def update_dataset(dataset_id):
 @login_required
 def delete_dataset(dataset_id):
     dataset = db.session.get(Dataset, dataset_id)
-    if not dataset or dataset.config.user_id != current_user.id:
+    if not dataset or not _designer_can_access_config(dataset.config):
         abort(404)
     
     config_uid = dataset.config.uid
@@ -10514,7 +10587,7 @@ def delete_dataset(dataset_id):
 def add_section(config_uid):
     config = db.session.scalars(
         select(Configuration)
-        .where(Configuration.uid == config_uid, Configuration.user_id == current_user.id)
+        .where(Configuration.uid == config_uid, _designer_config_access_clause())
     ).first()
 
     
@@ -10558,7 +10631,7 @@ def add_section(config_uid):
 @login_required
 def update_section(section_id):
     section = db.session.get(ConfigSection, section_id)
-    if not section or section.config.user_id != current_user.id:
+    if not section or not _designer_can_access_config(section.config):
         abort(404)
     
     code = request.form.get('code')
@@ -10594,7 +10667,7 @@ def update_section(section_id):
 @login_required
 def delete_section(section_id):
     section = db.session.get(ConfigSection, section_id)
-    if not section or section.config.user_id != current_user.id:
+    if not section or not _designer_can_access_config(section.config):
         abort(404)
     
     config_uid = section.config.uid
@@ -10688,7 +10761,7 @@ def sync_classes_from_server_handlers(config):
 @_routes.route('/config/<uid>/upload-server-handlers', methods=['POST'])
 @login_required
 def upload_server_handlers(uid):
-    config = Configuration.query.filter_by(uid=uid, user_id=current_user.id).first_or_404()
+    config = Configuration.query.filter(Configuration.uid == uid, _designer_config_access_clause()).first_or_404()
     
     upload_type = request.form.get('upload_type')
     handlers_code = ''
@@ -10731,7 +10804,7 @@ def upload_server_handlers(uid):
 @_routes.route('/config/<uid>/download-server-handlers')
 @login_required
 def download_server_handlers(uid):
-    config = Configuration.query.filter_by(uid=uid, user_id=current_user.id).first_or_404()
+    config = Configuration.query.filter(Configuration.uid == uid, _designer_config_access_clause()).first_or_404()
     if _config_is_ngenie_code_locked(config):
         abort(403, description=_ngenie_code_forbid_message())
     
@@ -10751,7 +10824,7 @@ def download_server_handlers(uid):
 @_routes.route('/config/<uid>/clear-server-handlers', methods=['POST'])
 @login_required
 def clear_server_handlers(uid):
-    config = Configuration.query.filter_by(uid=uid, user_id=current_user.id).first_or_404()
+    config = Configuration.query.filter(Configuration.uid == uid, _designer_config_access_clause()).first_or_404()
     
     config.nodes_server_handlers = None
     db.session.commit()
@@ -10770,7 +10843,7 @@ def clear_server_handlers(uid):
 def update_server_handlers_code(uid):
     config = db.session.scalars(
         select(Configuration)
-        .where(Configuration.uid == uid, Configuration.user_id == current_user.id)
+        .where(Configuration.uid == uid, _designer_config_access_clause())
     ).first()
     
     if not config:
@@ -10825,7 +10898,7 @@ def update_server_handlers_code(uid):
 @_routes.route('/config/<config_uid>/servers/create', methods=['POST'])
 @login_required
 def create_server(config_uid):
-    config = Configuration.query.filter_by(uid=config_uid, user_id=current_user.id).first_or_404()
+    config = Configuration.query.filter(Configuration.uid == config_uid, _designer_config_access_clause()).first_or_404()
     alias = request.form['alias']
     url = request.form['url']
     existing_count = Server.query.filter_by(config_id=config.id).count()
@@ -10844,7 +10917,7 @@ def create_server(config_uid):
 @login_required
 def delete_server(server_id):
     server = Server.query.join(Configuration).filter(
-        Server.id == server_id, Configuration.user_id == current_user.id
+        Server.id == server_id, _designer_config_access_clause()
     ).first_or_404()
     config_uid = server.config.uid
     config_id = server.config_id
@@ -10863,7 +10936,7 @@ def delete_server(server_id):
 @login_required
 def update_server(server_id):
     server = Server.query.join(Configuration).filter(
-        Server.id == server_id, Configuration.user_id == current_user.id
+        Server.id == server_id, _designer_config_access_clause()
     ).first_or_404()
 
     server.alias = request.form['alias']
@@ -10894,7 +10967,7 @@ def update_server(server_id):
 @_routes.route('/config/<config_uid>/rooms/create', methods=['POST'])
 @login_required
 def create_room_alias(config_uid):
-    config = Configuration.query.filter_by(uid=config_uid, user_id=current_user.id).first_or_404()
+    config = Configuration.query.filter(Configuration.uid == config_uid, _designer_config_access_clause()).first_or_404()
     alias = (request.form.get('alias') or '').strip()
     room_uid = (request.form.get('room_uid') or '').strip()
     if not alias or not room_uid:
@@ -10902,7 +10975,7 @@ def create_room_alias(config_uid):
         return redirect(url_for('edit_config', uid=config_uid, tab='rooms'))
 
     # Validate room exists and belongs to user
-    room = Room.query.filter_by(uid=room_uid, user_id=current_user.id).first()
+    room = Room.query.filter_by(uid=room_uid, user_id=config.user_id).first()
     if not room:
         flash('Room not found', 'danger')
         return redirect(url_for('edit_config', uid=config_uid, tab='rooms'))
@@ -10922,7 +10995,7 @@ def create_room_alias(config_uid):
 def update_room_alias(alias_id):
     ra = RoomAlias.query.join(Configuration).filter(
         RoomAlias.id == alias_id,
-        Configuration.user_id == current_user.id
+        _designer_config_access_clause()
     ).first_or_404()
 
     alias = (request.form.get('alias') or '').strip()
@@ -10931,7 +11004,7 @@ def update_room_alias(alias_id):
         flash('Alias and room are required', 'danger')
         return redirect(url_for('edit_config', uid=ra.config.uid, tab='rooms'))
 
-    room = Room.query.filter_by(uid=room_uid, user_id=current_user.id).first()
+    room = Room.query.filter_by(uid=room_uid, user_id=ra.config.user_id).first()
     if not room:
         flash('Room not found', 'danger')
         return redirect(url_for('edit_config', uid=ra.config.uid, tab='rooms'))
@@ -10947,7 +11020,7 @@ def update_room_alias(alias_id):
 def delete_room_alias(alias_id):
     ra = RoomAlias.query.join(Configuration).filter(
         RoomAlias.id == alias_id,
-        Configuration.user_id == current_user.id
+        _designer_config_access_clause()
     ).first_or_404()
     cfg_uid = ra.config.uid
     db.session.delete(ra)
@@ -11067,6 +11140,7 @@ UI_COMPONENT_TEMPLATES = OrderedDict([
     ('ActiveCV', ' [ {"type":"Parameters","height":0,"w":1}, {"type":"ActiveCV","id":"active_cv","width":-1,"height":-1} ],   [ {"type":"Parameters","height":0,"w":1}, {"type":"VerticalLayout","id":"cv_info_container","width":-1,"height":-1,"value":[]} ]'),
     ('YandexMap', '{"type":"YandexMap","id":"my_map","height":260,"events":true}'),
     ('OSMMap', '{"type":"OSMMap","id":"my_map","height":260,"events":true}'),
+    ('Map (Web)', '{"type":"Map","id":"my_map","value":"@points","center":[55.75,37.62],"zoom":10,"height":300}'),
 ])
 
 WIZARD_ACTIVE_TEMPLATES = OrderedDict([
@@ -11166,7 +11240,7 @@ def _enforce_web_access_modes():
     if endpoint in {
         "index", "public_offer", "logout", "choose_mode", "static", "favicon", "set_language",
         "demo_products_page", "article_page", "article_preview", "article_asset",
-        "edit_profile", "update_device_token",
+        "edit_profile", "update_device_token", "server_administration",
     }:
         return
 
@@ -11272,6 +11346,9 @@ def update_device_token(device_id):
 def edit_profile():
     if request.method == 'POST':
         if os.environ.get('NODA_SELF_HOSTED') != '1' or current_user.email != ADMIN_LOGIN:
+            ensure_identity = _app_helper('_ensure_system_user_identity')
+            if callable(ensure_identity):
+                ensure_identity(current_user)
             current_user.email = request.form.get('email')
         if request.form.get('password'):
             pwd = request.form.get('password')
@@ -11285,7 +11362,7 @@ def edit_profile():
         db.session.commit()
         _sync_system_users_for_current_user()
         flash(_('Profile updated successfully'), 'success')
-        return redirect(url_for('dashboard'))
+        return redirect(url_for('dashboard' if current_user.can_designer else 'choose_mode'))
 
     devices = UserDevice.query.filter_by(user_id=current_user.id).all()
     qr_img = None
@@ -11376,6 +11453,7 @@ def admin_dashboard():
                          active_users_count=active_users_count,
                          active_devices_count=active_devices_count,
                          users_with_stats=users_with_stats,
+                         system_user_ids={user.id: _system_user_id_for_display(user) for user, _ in users_with_stats},
                          ngenie_code_feature_requests=ngenie_code_feature_requests,
                          ngenie_code_debug_records=ngenie_code_debug_records,
                          admin_solutions=admin_solutions,
@@ -11407,6 +11485,7 @@ def admin_user_detail(user_id):
     
     return render_template('admin_user_detail.html',
                          user=user,
+                         system_user_id=_system_user_id_for_display(user),
                          devices=devices,
                          configurations=configurations,
                          rooms=rooms,
@@ -11430,7 +11509,75 @@ def admin_toggle_user_active(user_id):
 @_routes.route('/choose-mode')
 @login_required
 def choose_mode():
-    return render_template('choose_mode.html', show_ai_repository=_current_user_has_admin_login())
+    is_admin = _current_user_has_admin_login()
+    return render_template('choose_mode.html', show_ai_repository=is_admin,
+                           show_server_administration=is_admin, show_users=_can_manage('users'))
+
+
+@_routes.route('/server-administration', methods=['GET', 'POST'])
+@login_required
+def server_administration():
+    import server_settings as settings
+
+    if not _current_user_has_admin_login():
+        abort(403)
+    tab = request.args.get('tab', 'general')
+    if tab not in ('general', 'integrations', 'ai', 'semantic', 'jobs', 'performance'):
+        abort(404)
+    csrf_token = session.get('_server_administration_csrf')
+    if request.method == 'POST':
+        if not csrf_token or not secrets.compare_digest(str(request.form.get('csrf_token') or ''), csrf_token):
+            abort(403)
+        try:
+            if tab == 'general':
+                settings.set_client_extensions_enabled(request.form.get('client_extensions_enabled') == '1')
+            elif tab == 'integrations':
+                values = settings.validate_s3(request.form)
+                settings.save_s3_profile(values, request.form.get('access_key', '').strip(),
+                                         request.form.get('secret_key', '').strip(),
+                                         request.form.get('session_token', '').strip(),
+                                         request.form.get('clear_credentials') == '1')
+            else:
+                values = settings.validate_numbers(tab, request.form)
+                if tab == 'semantic':
+                    values['NODE_SEMANTIC_MODEL_PRELOAD'] = '1' if request.form.get('preload') == '1' else '0'
+                elif tab == 'jobs':
+                    mode = request.form.get('NODA_BACKGROUND_MODE')
+                    if mode not in ('process', 'thread'):
+                        raise ValueError('Некорректный режим фоновых задач')
+                    values['NODA_BACKGROUND_MODE'] = mode
+                elif tab == 'ai':
+                    from ai_engine.inference import save_settings_from_request
+                    from ai_engine.repository import ModelRepository
+                    for key in settings.AI_TEXT_KEYS:
+                        values[key] = str(request.form.get(key, '')).strip()
+                    save_settings_from_request(request.form.get('default_provider'), request.form.get('local_ref', ''),
+                                               request.form.get('remote_model', ''), ModelRepository())
+                settings.save_settings(values)
+            flash(_('Settings saved'), 'success')
+        except (ValueError, OSError, RuntimeError) as exc:
+            # Never include S3 credentials or provider exceptions in browser messages.
+            flash(str(exc) if isinstance(exc, ValueError) else _('Could not save server settings'), 'danger')
+        return redirect(url_for('server_administration', tab=tab))
+    if not csrf_token:
+        csrf_token = secrets.token_urlsafe(32)
+        session['_server_administration_csrf'] = csrf_token
+    context = dict(tab=tab, csrf_token=csrf_token, client_extensions_enabled=settings.client_extensions_enabled(),
+                   fields=settings.NUMBER_SETTINGS.get(tab, []),
+                   numbers={field[0]: settings.number_setting(field[0]) for field in settings.NUMBER_SETTINGS.get(tab, [])})
+    if tab == 'integrations':
+        context.update(s3_settings=settings.s3_settings(), s3_credentials_saved=bool(settings.s3_credentials()))
+    elif tab == 'semantic':
+        context['preload'] = str(settings.setting('NODE_SEMANTIC_MODEL_PRELOAD', '0')).lower() not in ('0', 'false', 'no', 'off')
+    elif tab == 'jobs':
+        context['background_mode'] = settings.setting('NODA_BACKGROUND_MODE', 'process')
+    elif tab == 'ai':
+        from ai_engine.repository import ModelRepository
+        from ai_engine.settings import load_settings
+        repo = ModelRepository()
+        context.update(ai_settings=load_settings(repo), models=[m for m in repo.list() if m.get('published')],
+                       vision={key: settings.setting(key) for key in settings.AI_TEXT_KEYS})
+    return render_template('server_administration.html', **context)
 
 
 def _materialize_profile_templates_for_config(config):
@@ -11486,6 +11633,7 @@ def _materialize_profile_templates_for_config(config):
                 access = UserProfileClassAccess(profile_id=profile.id, config_id=config.id, class_name=class_name)
                 db.session.add(access)
             access.visible = bool(item.get('visible', item.get('access', True)))
+            access.system_user_edit = bool(item.get('system_user_edit', False)) if class_name == '_User' else False
             rls = item.get('rls') if isinstance(item.get('rls'), dict) else item
             access.rls_enabled = bool(rls.get('rls_enabled', rls.get('enabled', False)))
             access.rls_mode = str(rls.get('rls_mode', rls.get('mode', 'allow')) or 'allow')
@@ -11500,6 +11648,14 @@ def _materialize_profile_templates_for_config(config):
 def _app_helper(name):
     app_mod = sys.modules.get('app') or sys.modules.get('__main__')
     return getattr(app_mod, name, None) if app_mod else None
+
+
+def _system_user_id_for_display(user):
+    config_uid = _app_helper('_system_config_uid_for_owner')
+    full_id = _app_helper('_system_user_full_id')
+    if callable(config_uid) and callable(full_id):
+        return full_id(config_uid(_scope_owner_id(user)), user)
+    return ''
 
 
 def _ensure_system_config_for_current_user(sync_users=True):
@@ -11548,7 +11704,13 @@ def _parse_class_fields_meta_for_profile_editor(cls):
     try:
         parsed = json.loads(raw) if isinstance(raw, str) and raw.strip() else raw
     except Exception:
-        parsed = None
+        # DataStructure is normally NodaLogic's line-oriented DSL, not JSON.
+        from client_app.data_structure import parse_data_structure
+        schema = parse_data_structure(raw)
+        parsed = {'fields': list(schema.get('fields') or []) + [
+            item for item in (schema.get('tables') or [])
+            if item.get('kind') == 'list' and item.get('relation') in ('node', 'childnode')
+        ]}
 
     fields = []
     if isinstance(parsed, dict):
@@ -11564,9 +11726,14 @@ def _parse_class_fields_meta_for_profile_editor(cls):
         ref_class = ""
         if isinstance(item, dict):
             name = str(item.get("name") or item.get("id") or item.get("field") or "").strip()
-            caption = str(item.get("caption") or item.get("title") or name or "")
+            caption = str(item.get("caption") or item.get("title") or item.get("label") or name or "")
             ftype = str(item.get("type") or item.get("input_type") or item.get("field_type") or "string").strip() or "string"
-            ref_class = str(item.get("class") or item.get("class_name") or item.get("node_class") or item.get("ref_class") or "").strip()
+            ref_class = str(item.get("class") or item.get("class_name") or item.get("node_class") or item.get("ref_class") or item.get('target') or "").strip()
+            match = node_re.search(ftype)
+            if match and not ref_class:
+                ref_class = match.group(1)
+            if match or (ref_class and item.get('kind') == 'childnode'):
+                ftype = 'node'
         elif isinstance(item, str):
             txt = item.strip()
             caption = txt
@@ -11589,10 +11756,12 @@ def _parse_class_fields_meta_for_profile_editor(cls):
         norm_type = str(ftype or "string").strip().lower()
         if norm_type in ("str", "text", "stringfield"):
             norm_type = "string"
-        elif norm_type in ("bool", "checkbox"):
+        elif norm_type in ("bool", "checkbox", "check", "switch", "галочка"):
             norm_type = "boolean"
-        elif norm_type in ("int", "integer", "float", "decimal", "numeric"):
+        elif norm_type in ("int", "integer", "float", "double", "decimal", "numeric"):
             norm_type = "number"
+        elif norm_type == 'datetime':
+            norm_type = 'date'
         elif norm_type.startswith("node"):
             norm_type = "node"
         meta.append({"name": name, "type": norm_type, "caption": caption or name, "ref_class": ref_class})
@@ -11616,7 +11785,7 @@ def _rls_normalize_rule_values(values):
     return [x.strip() for x in str(values or '').replace(';', ',').replace('\n', ',').split(',') if x.strip()]
 
 
-def _build_rls_handler_from_rules(rules):
+def _build_rls_handler_from_rules(rules, *, registration=False):
     """Generated editable Python body. It sets result=True when the row matches the table."""
     compact_rules = []
     for r in rules or []:
@@ -11640,7 +11809,8 @@ def _build_rls_handler_from_rules(rules):
         })
 
     lines = [
-        "# Generated from the RLS table. You may edit this code.",
+        ("# Сформировано из условий регистрации. Код можно изменить."
+         if registration else "# Generated from the RLS table. You may edit this code."),
         "# Context/signature:",
         "#   data / _data  - current node data dict",
         "#   node_id / _id  - current node id",
@@ -11657,8 +11827,12 @@ def _build_rls_handler_from_rules(rules):
         value_type = rule.get('value_type') or 'string'
         values = rule.get('values') or []
         lines.append("")
-        lines.append(f"# Rule {idx}: {field} {op} {values}")
-        lines.append(f"actual = _rls_norm(_rls_get(data, {json.dumps(field, ensure_ascii=False)}), {json.dumps(value_type, ensure_ascii=False)})")
+        lines.append(f"# Rule {idx}: {field!r} {op} {values}" if registration else f"# Rule {idx}: {field} {op} {values}")
+        if registration:
+            lines.append(f"actual_values = [_rls_norm(value, {value_type!r}) for value in _rls_list(_rls_get(data, {field!r}))]")
+            lines.append("actual = actual_values[0] if actual_values else ''")
+        else:
+            lines.append(f"actual = _rls_norm(_rls_get(data, {json.dumps(field, ensure_ascii=False)}), {json.dumps(value_type, ensure_ascii=False)})")
         if op in ('=', 'eq', 'equal', 'equals'):
             expected = values[0] if values else ''
             lines.append(f"expected = _rls_norm({json.dumps(expected, ensure_ascii=False)}, {json.dumps(value_type, ensure_ascii=False)})")
@@ -11671,11 +11845,13 @@ def _build_rls_handler_from_rules(rules):
             lines.append("    result = False")
         elif op in ('not', 'not in', 'not_in', 'exclude'):
             lines.append(f"forbidden_values = [_rls_norm(x, {json.dumps(value_type, ensure_ascii=False)}) for x in {json.dumps(values, ensure_ascii=False)}]")
-            lines.append("if result and actual in forbidden_values:")
+            lines.append("if result and any(value in forbidden_values for value in actual_values):"
+                         if registration else "if result and actual in forbidden_values:")
             lines.append("    result = False")
         else:
             lines.append(f"allowed_values = [_rls_norm(x, {json.dumps(value_type, ensure_ascii=False)}) for x in {json.dumps(values, ensure_ascii=False)}]")
-            lines.append("if result and actual not in allowed_values:")
+            lines.append("if result and not (any(value in allowed_values for value in actual_values) if allowed_values else actual_values):"
+                         if registration else "if result and actual not in allowed_values:")
             lines.append("    result = False")
 
     return "\n".join(lines).lstrip() + "\n"
@@ -11755,6 +11931,29 @@ def _assign_profiles_to_user(user_id, profile_ids, owner_id):
     db.session.commit()
 
 
+def _manageable_user_configurations(owner_id):
+    """Business configurations this administrator may assign within the tenant."""
+    return select(Configuration).where(
+        Configuration.user_id == owner_id,
+        sa.or_(Configuration.is_system == False, Configuration.is_system.is_(None)),
+        _designer_visible_configuration_clause(),
+        _designer_config_access_clause(),
+    )
+
+
+def _requested_config_assignments(owner_id):
+    allowed = set(db.session.scalars(_manageable_user_configurations(owner_id).with_only_columns(Configuration.id)))
+    wanted = set()
+    for config_id in request.form.getlist('config_ids'):
+        try:
+            config_id = int(config_id)
+        except (TypeError, ValueError):
+            continue
+        if config_id in allowed:
+            wanted.add(config_id)
+    return allowed, wanted
+
+
 @_routes.route('/users', methods=['GET'])
 @login_required
 def users_manage():
@@ -11770,15 +11969,9 @@ def users_manage():
         select(User).where(User.parent_user_id == owner_id).order_by(User.email)
     ).scalars().all()
 
-    # configs owned by current_user (only business configs can be shared here)
+    # Only configurations the administrator can assign are shown in the forms.
     cfgs = db.session.execute(
-        select(Configuration)
-        .where(
-            Configuration.user_id == owner_id,
-            sa.or_(Configuration.is_system == False, Configuration.is_system.is_(None)),
-            _designer_visible_configuration_clause(),
-        )
-        .order_by(Configuration.name)
+        _manageable_user_configurations(owner_id).order_by(Configuration.name)
     ).scalars().all()
 
     profiles = db.session.execute(
@@ -11786,7 +11979,9 @@ def users_manage():
     ).scalars().all()
 
     # map: user_id -> set(config_id)
+    manageable_ids = {cfg.id for cfg in cfgs}
     access_map = {}
+    full_data_access_editable = {}
     for u in users:
         ids = set()
         for a in (u.config_access or []):
@@ -11794,13 +11989,15 @@ def users_manage():
                 ids.add(int(a.config_id))
             except Exception:
                 pass
-        access_map[u.id] = ids
+        access_map[u.id] = ids & manageable_ids
+        full_data_access_editable[u.id] = current_user.id == owner_id or ids <= manageable_ids
 
     role_map = {}
     for u in users:
         role_map[u.id] = {int(r.profile_id) for r in (u.profile_roles or [])}
 
-    return render_template('users_manage.html', users=users, configs=cfgs, access_map=access_map, profiles=profiles, role_map=role_map, can_grant_admin=bool(getattr(current_user, 'can_designer', False)))
+    system_user_ids = {u.id: _system_user_id_for_display(u) for u in users}
+    return render_template('users_manage.html', users=users, configs=cfgs, access_map=access_map, profiles=profiles, role_map=role_map, system_user_ids=system_user_ids, full_data_access_editable=full_data_access_editable, can_grant_admin=bool(getattr(current_user, 'can_designer', False)))
 
 
 @_routes.route('/users/create', methods=['POST'])
@@ -11830,6 +12027,7 @@ def users_create():
         can_designer=bool(request.form.get('can_designer')) if can_grant_admin else False,
         can_client=bool(request.form.get('can_client')),
         can_api=bool(request.form.get('can_api')),
+        full_data_access=bool(request.form.get('full_data_access')),
         can_manage_users=bool(request.form.get('can_manage_users')) if can_grant_admin else False,
         can_manage_rooms=bool(request.form.get('can_manage_rooms')) if can_grant_admin else False,
         can_manage_servers=bool(request.form.get('can_manage_servers')) if can_grant_admin else False,
@@ -11837,20 +12035,14 @@ def users_create():
         offer_pin=bool(request.form.get('offer_pin')),
     )
     db.session.add(u)
-    db.session.commit()
+    db.session.flush()
+    ensure_identity = _app_helper('_ensure_system_user_identity')
+    if callable(ensure_identity):
+        ensure_identity(u)
 
-    # config access (only configs owned by current_user)
-    cfg_ids = request.form.getlist('config_ids')
-    owned_cfgs = db.session.execute(select(Configuration.id).where(Configuration.user_id == owner_id, sa.or_(Configuration.is_system == False, Configuration.is_system.is_(None)))).scalars().all()
-    owned_set = set(int(x) for x in owned_cfgs)
-    for cid in cfg_ids:
-        try:
-            icid = int(cid)
-        except Exception:
-            continue
-        if icid not in owned_set:
-            continue
-        db.session.add(UserConfigAccess(user_id=u.id, config_id=icid))
+    _, wanted = _requested_config_assignments(owner_id)
+    for config_id in wanted:
+        db.session.add(UserConfigAccess(user_id=u.id, config_id=config_id))
     db.session.commit()
     _assign_profiles_to_user(u.id, request.form.getlist('profile_ids'), owner_id)
     _sync_system_users_for_current_user()
@@ -11888,27 +12080,18 @@ def users_update(user_id: int):
         u.password = generate_password_hash(new_pwd)
         u.android_password_sha256 = hashlib.sha256(new_pwd.encode('utf-8')).hexdigest()
 
-    # rewrite config access set
-    cfg_ids = request.form.getlist('config_ids')
-    owned_cfgs = db.session.execute(select(Configuration.id).where(Configuration.user_id == owner_id, sa.or_(Configuration.is_system == False, Configuration.is_system.is_(None)))).scalars().all()
-    owned_set = set(int(x) for x in owned_cfgs)
-    wanted = set()
-    for cid in cfg_ids:
-        try:
-            icid = int(cid)
-        except Exception:
-            continue
-        if icid in owned_set:
-            wanted.add(icid)
-
-    # delete old
-    db.session.execute(
-        sa.delete(UserConfigAccess).where(UserConfigAccess.user_id == u.id)
-    )
-    db.session.commit()
-
-    for icid in sorted(wanted):
-        db.session.add(UserConfigAccess(user_id=u.id, config_id=icid))
+    # Replace only the grants that were available in this administrator's form.
+    allowed, wanted = _requested_config_assignments(owner_id)
+    existing = {a.config_id for a in u.config_access}
+    if current_user.id == owner_id or existing <= allowed:
+        u.full_data_access = bool(request.form.get('full_data_access'))
+    if allowed:
+        db.session.execute(sa.delete(UserConfigAccess).where(
+            UserConfigAccess.user_id == u.id,
+            UserConfigAccess.config_id.in_(allowed),
+        ))
+    for config_id in wanted:
+        db.session.add(UserConfigAccess(user_id=u.id, config_id=config_id))
     db.session.commit()
     _assign_profiles_to_user(u.id, request.form.getlist('profile_ids'), owner_id)
     _sync_system_users_for_current_user()
@@ -11927,10 +12110,53 @@ def profiles_create():
     if not name:
         flash(_('Profile name is required'), 'error')
         return redirect(url_for('users_manage'))
-    profile = UserProfile(uid=str(uuid.uuid4()), name=name, owner_user_id=current_user.id)
+    profile = UserProfile(uid=str(uuid.uuid4()), name=name, owner_user_id=_scope_owner_id())
     db.session.add(profile)
     db.session.commit()
     flash(_('Profile created'), 'success')
+    return redirect(url_for('profile_edit', profile_uid=profile.uid))
+
+
+@_routes.route('/profiles/<profile_uid>/copy', methods=['POST'])
+@login_required
+def profile_copy(profile_uid):
+    if not bool(getattr(current_user, 'can_designer', False)):
+        abort(403)
+    source = db.session.execute(
+        select(UserProfile).options(selectinload(UserProfile.class_access)).where(
+            UserProfile.uid == profile_uid,
+            UserProfile.owner_user_id.in_({current_user.id, _scope_owner_id()}),
+        )
+    ).scalar_one_or_none()
+    if not source:
+        abort(404)
+
+    existing_names = set(db.session.execute(select(UserProfile.name).where(
+        UserProfile.owner_user_id == source.owner_user_id,
+    )).scalars())
+    base_name = _('Copy of %(name)s', name=source.name)[:200]
+    name = base_name
+    number = 2
+    while name in existing_names:
+        suffix = f' {number}'
+        name = base_name[:200-len(suffix)] + suffix
+        number += 1
+
+    profile = UserProfile(name=name, description=source.description, owner_user_id=source.owner_user_id)
+    for access in source.class_access:
+        profile.class_access.append(UserProfileClassAccess(
+            config_id=access.config_id,
+            class_name=access.class_name,
+            visible=access.visible,
+            rls_enabled=access.rls_enabled,
+            rls_mode=access.rls_mode,
+            rls_rules_json=deepcopy(access.rls_rules_json),
+            rls_handler_code=access.rls_handler_code,
+            system_user_edit=access.system_user_edit,
+        ))
+    db.session.add(profile)
+    db.session.commit()
+    flash(_('Profile copied'), 'success')
     return redirect(url_for('profile_edit', profile_uid=profile.uid))
 
 
@@ -11967,6 +12193,7 @@ def api_profiles():
                     'rls_mode': a.rls_mode or 'allow',
                     'rules': a.rls_rules_json or [],
                     'handler_code': a.rls_handler_code or '',
+                    'system_user_edit': bool(a.system_user_edit),
                 }
                 for a in (p.class_access or [])
             ]
@@ -12002,6 +12229,7 @@ def api_profile_access(profile_uid):
             access = UserProfileClassAccess(profile_id=profile.id, config_id=cfg.id, class_name=class_name)
             db.session.add(access)
         access.visible = bool(item.get('visible', True))
+        access.system_user_edit = bool(item.get('system_user_edit', False)) if class_name == '_User' else False
         access.rls_enabled = bool(item.get('rls_enabled', item.get('rls', False)))
         access.rls_mode = str(item.get('rls_mode', item.get('mode', 'allow')) or 'allow')
         access.rls_rules_json = item.get('rules', item.get('rls_rules_json', [])) or []
@@ -12024,9 +12252,7 @@ def _profile_value_source_options(configs=None):
     # _System/user synchronisation merely to populate a class dropdown.
     if configs is None:
         _ensure_system_config_for_current_user(sync_users=False)
-    cfgs = list(configs or [])
-    if not cfgs:
-        cfgs = db.session.execute(
+        configs = db.session.execute(
             select(Configuration)
             .where(
                 Configuration.user_id == current_user.id,
@@ -12035,7 +12261,7 @@ def _profile_value_source_options(configs=None):
             .order_by(Configuration.is_system, Configuration.name)
         ).scalars().all()
     out = []
-    for cfg in cfgs:
+    for cfg in configs:
         classes = []
         for cls in sorted((cfg.classes or []), key=lambda c: (c.display_name or c.name or '').lower()):
             name = str(getattr(cls, 'name', '') or '').strip()
@@ -12223,7 +12449,10 @@ def api_profile_value_options():
     except Exception:
         limit = 100
     cfg = db.session.execute(
-        select(Configuration).where(Configuration.uid == config_uid, Configuration.user_id == current_user.id)
+        select(Configuration).where(
+            Configuration.uid == config_uid,
+            Configuration.user_id.in_({current_user.id, _scope_owner_id()}),
+        )
     ).scalar_one_or_none()
     if not cfg or not class_name:
         return jsonify([])
@@ -12249,19 +12478,25 @@ def profile_edit(profile_uid):
     profile = db.session.execute(
         select(UserProfile)
         .options(selectinload(UserProfile.class_access))
-        .where(UserProfile.uid == profile_uid, UserProfile.owner_user_id == current_user.id)
+        .where(UserProfile.uid == profile_uid, UserProfile.owner_user_id.in_({current_user.id, _scope_owner_id()}))
     ).scalar_one_or_none()
     if not profile:
         abort(404)
 
-    # Opening a role only needs class schemas. Avoid the old synchronous
-    # _System user refresh and eager-load all class rows in one SQL round trip.
+    # Opening a role only needs class schemas, without configuration handlers,
+    # layouts or images. Keep the system user refresh out of this request.
     _ensure_system_config_for_current_user(sync_users=False)
     all_cfgs = db.session.execute(
         select(Configuration)
-        .options(selectinload(Configuration.classes))
+        .options(
+            load_only(Configuration.id, Configuration.uid, Configuration.name, Configuration.is_system),
+            selectinload(Configuration.classes).load_only(
+                ConfigClass.id, ConfigClass.config_id, ConfigClass.name,
+                ConfigClass.display_name, ConfigClass.data_structure, ConfigClass.system_user_source,
+            ),
+        )
         .where(
-            Configuration.user_id == current_user.id,
+            Configuration.user_id == profile.owner_user_id,
             _designer_visible_configuration_clause(),
         )
         .order_by(Configuration.is_system, Configuration.name)
@@ -12270,6 +12505,8 @@ def profile_edit(profile_uid):
 
     class_rows = []
     config_groups = []
+    saving = request.method == 'POST'
+    default_handler_code = '' if saving else _build_rls_handler_from_rules([]).lstrip()
     access_by_key = {}
     for access in (profile.class_access or []):
         access_by_key[(int(access.config_id), str(access.class_name))] = access
@@ -12279,26 +12516,26 @@ def profile_edit(profile_uid):
         for cls in sorted((cfg.classes or []), key=lambda c: (c.display_name or c.name or '').lower()):
             key = _profile_access_key(cfg.id, cls.id)
             access = access_by_key.get((int(cfg.id), str(cls.name)))
-            rules = []
-            if access and access.rls_rules_json:
-                rules = access.rls_rules_json if isinstance(access.rls_rules_json, list) else []
-            field_meta = _parse_class_fields_meta_for_profile_editor(cls)
             row = {
                 'key': key,
                 'config': cfg,
                 'class': cls,
                 'access': access,
                 'enabled': bool(access and access.visible),
-                'fields': [x.get('name') for x in field_meta],
-                'field_meta': field_meta,
-                'rules': rules,
-                'handler_code': ((access.rls_handler_code if access else '') or _build_rls_handler_from_rules(rules)).lstrip(),
             }
+            if not saving:
+                row['field_meta'] = _parse_class_fields_meta_for_profile_editor(cls)
+                if access:
+                    rules = access.rls_rules_json if isinstance(access.rls_rules_json, list) else []
+                    row['rules'] = rules
+                    row['handler_code'] = (access.rls_handler_code or (
+                        _build_rls_handler_from_rules(rules) if rules else default_handler_code
+                    )).lstrip()
             class_rows.append(row)
             group_rows.append(row)
         config_groups.append({'config': cfg, 'rows': group_rows})
 
-    if request.method == 'POST':
+    if saving:
         profile.name = (request.form.get('name') or '').strip() or profile.name
         profile.description = request.form.get('description') or ''
         rebuild_count = 0
@@ -12318,6 +12555,7 @@ def profile_edit(profile_uid):
                 db.session.add(access)
                 db.session.flush()
             access.visible = True
+            access.system_user_edit = bool(cls.system_user_source and request.form.get(f'system_user_edit_{key}'))
             access.rls_enabled = bool(request.form.get(f'rls_enabled_{key}'))
             access.rls_mode = request.form.get(f'rls_mode_{key}') or 'allow'
             rules = _profile_rules_from_form(request.form, key)
@@ -12336,6 +12574,7 @@ def profile_edit(profile_uid):
         profile=profile,
         class_rows=class_rows,
         config_groups=config_groups,
+        default_handler_code=default_handler_code,
         value_source_configs=_profile_value_source_options(configs=all_cfgs),
         selected_count=sum(1 for r in class_rows if r.get('enabled')),
     )
@@ -12347,7 +12586,7 @@ def profile_delete(profile_uid):
     if not bool(getattr(current_user, 'can_designer', False)):
         abort(403)
     profile = db.session.execute(
-        select(UserProfile).where(UserProfile.uid == profile_uid, UserProfile.owner_user_id == current_user.id)
+        select(UserProfile).where(UserProfile.uid == profile_uid, UserProfile.owner_user_id.in_({current_user.id, _scope_owner_id()}))
     ).scalar_one_or_none()
     if not profile:
         abort(404)
@@ -13951,7 +14190,7 @@ def contracts_prepare_config(config_uid):
 def dashboard():
     _backfill_installed_demo_visibility(current_user.id)
     stmt = select(Configuration).where(
-        Configuration.user_id == current_user.id,
+        _designer_config_access_clause(),
         sa.or_(Configuration.is_system == False, Configuration.is_system.is_(None)),
         _designer_visible_configuration_clause(),
     )
@@ -13960,7 +14199,8 @@ def dashboard():
     stmt = select(Room).where(Room.user_id == current_user.id)
     rooms = db.session.execute(stmt).scalars().all()
     
-    return render_template('dashboard.html', configs=configs, rooms=rooms)
+    owned_configs = [config for config in configs if config.user_id == current_user.id]
+    return render_template('dashboard.html', configs=configs, owned_configs=owned_configs, rooms=rooms)
 
 
 _CONFIG_BACKUP_MAX_BYTES = 1024 * 1024 * 1024
@@ -14295,6 +14535,7 @@ def dashboard_config_backup_import():
 @_routes.route('/contracts')
 @login_required
 def contracts_page():
+    from models import ContractSubscription
     contracts = db.session.execute(
         select(Contract).where(Contract.user_id == current_user.id).order_by(Contract.updated_at.desc(), Contract.created_at.desc())
     ).scalars().all()
@@ -14306,7 +14547,90 @@ def contracts_page():
         })
     configs = _contract_accessible_configs(current_user)
     config_classes = {str(cfg.uid): [str(getattr(c, 'name', '') or '') for c in (cfg.classes or []) if str(getattr(c, 'name', '') or '').strip()] for cfg in configs}
-    return render_template('contracts.html', contracts=contracts_with_stats, configs=configs, config_classes=config_classes)
+    contract_fields = {str(cfg.uid): {str(c.name): _parse_class_fields_meta_for_profile_editor(c)
+                       for c in (cfg.classes or []) if getattr(c, 'name', None)} for cfg in configs}
+    subscriptions = db.session.execute(select(ContractSubscription).where(
+        ContractSubscription.user_id == current_user.id).order_by(ContractSubscription.name)).scalars().all()
+    return render_template('contracts.html', contracts=contracts_with_stats, configs=configs, config_classes=config_classes, contract_fields=contract_fields, subscriptions=subscriptions)
+
+
+@_routes.route('/api/contract-value-options')
+@login_required
+def api_contract_value_options():
+    """Node picker for contracts, restricted to configurations accessible to the owner."""
+    config_uid = (request.args.get('config_uid') or '').strip()
+    class_name = (request.args.get('class_name') or '').strip()
+    cfg = next((c for c in _contract_accessible_configs(current_user) if str(c.uid) == config_uid), None)
+    if not cfg:
+        abort(403)
+    cls = next((c for c in (cfg.classes or []) if str(c.name) == class_name), None)
+    if not cls:
+        abort(404)
+    return jsonify(_contract_value_page(config_uid, cls, request.args))
+
+
+@_routes.route('/api/contract-registration-code', methods=['POST'])
+@login_required
+def api_contract_registration_code():
+    if not getattr(current_user, 'can_designer', False):
+        abort(403)
+    payload = request.get_json(silent=True)
+    rules = payload.get('rules') if isinstance(payload, dict) else None
+    if not isinstance(rules, list) or len(rules) > 100:
+        return jsonify(error='Условия должны быть списком, не более 100 строк.'), 400
+    return jsonify(handler=_build_rls_handler_from_rules(rules, registration=True))
+
+
+def _contract_value_page(config_uid, cls, args):
+    class_name = cls.name
+    ids = _rls_normalize_rule_values(args.get('ids') or '')
+    if ids:
+        return {'items': _profile_storage_items(config_uid, class_name, ids=ids[:200], limit=200), 'has_more': False, 'next_cursor': ''}
+
+    import nodes
+    storage_dir = str(getattr(nodes, 'STORAGE_BASE_PATH', 'node_storage') or 'node_storage')
+    db_path = os.path.join(storage_dir, f'{class_name}_{config_uid}.sqlite')
+    if not os.path.isfile(db_path):
+        return {'items': [], 'has_more': False, 'next_cursor': ''}
+    query = (args.get('q') or '').strip().lower()
+    after = args.get('cursor') or ''
+    items = []
+    scanned = 0
+    more = False
+    conn = sqlite3.connect(db_path, timeout=15.0)
+    try:
+        conn.execute('PRAGMA query_only=ON')
+        table = '"' + str(nodes.Node._atomic_sqlite_table(conn)).replace('"', '""') + '"'
+        while len(items) < 50 and scanned < 2000:
+            rows = conn.execute(f'SELECT key, value FROM {table} WHERE key > ? ORDER BY key LIMIT 100', (after,)).fetchall()
+            if not rows:
+                break
+            for key, blob in rows:
+                after = str(key)
+                scanned += 1
+                try:
+                    payload = pickle.loads(blob)
+                except Exception:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                data = payload.get('_data') if isinstance(payload.get('_data'), dict) else {}
+                raw_id = str(payload.get('_id') or data.get('_id') or key)
+                uid = raw_id if '$' in raw_id else f'{config_uid}${class_name}${raw_id}'
+                label = _profile_node_option_label(cls, raw_id, data)
+                if query and query not in (raw_id + ' ' + uid + ' ' + label + ' ' + json.dumps(data, ensure_ascii=False, default=str)).lower():
+                    continue
+                items.append({'uid': uid, '_view': label, 'text': label, 'id': uid})
+                if len(items) >= 50:
+                    break
+            if len(items) >= 50 or scanned >= 2000:
+                more = bool(conn.execute(f'SELECT 1 FROM {table} WHERE key > ? LIMIT 1', (after,)).fetchone())
+                break
+            if len(rows) < 100:
+                break
+    finally:
+        conn.close()
+    return {'items': items, 'has_more': more, 'next_cursor': after if more else ''}
 
 
 @_routes.route('/contracts/create', methods=['POST'])
@@ -14434,12 +14758,12 @@ def before_request():
 
 
 def update_config_timestamp(response):
-    if request.endpoint in ['add_method', 'delete_method', 'edit_method', 
+    if response.status_code < 400 and request.endpoint in ['add_method', 'delete_method', 'edit_method',
                           'add_event', 'edit_event', 'edit_class']:
         class_id = request.view_args.get('class_id')
         if class_id:
             class_obj = db.session.get(ConfigClass, class_id)
-            if class_obj:
+            if class_obj and _designer_can_access_config(class_obj.config):
                 class_obj.config.update_last_modified()
     return response    
 

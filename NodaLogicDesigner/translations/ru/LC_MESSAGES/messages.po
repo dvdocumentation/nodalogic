@@ -5072,6 +5072,18 @@ msgstr "Печать"
 msgid "Export to PDF"
 msgstr "Выгрузить в PDF"
 
+#: templates/client/node_form.html
+msgid "Export"
+msgstr "Экспорт"
+
+#: templates/client/node_form.html
+msgid "To PDF"
+msgstr "В PDF"
+
+#: templates/client/node_form.html
+msgid "Resize settings panel"
+msgstr "Изменить ширину панели настроек"
+
 #: deliverables/nodalogic-readme-refresh/NodaLogicDesigner/templates/client/node_form.html:962
 #: deliverables/nodalogic-readme-refresh/NodaLogicDesigner/templates/node_form.html:958
 #: deliverables/nodalogic-self-hosted/templates/client/node_form.html:982
@@ -7693,3 +7705,80 @@ msgstr "Вызовы"
 
 msgid "Self, ms"
 msgstr "Собственное, мс"
+
+msgid "Default web list view"
+msgstr "Вид списка в веб-клиенте по умолчанию"
+
+msgid "List view"
+msgstr "Вид списка"
+
+msgid "Pages"
+msgstr "Страницы"
+
+msgid "Use creation order for paginated lists"
+msgstr "Показывать страницы в порядке создания"
+
+msgid "Previous"
+msgstr "Назад"
+
+msgid "Next"
+msgstr "Вперёд"
+
+msgid "Pagination is unavailable for this search or repository."
+msgstr "Постраничный просмотр для этого поиска или репозитория пока недоступен."
+
+msgid "To enable pagination, rebuild the index in the configurator. The current list is limited."
+msgstr "Чтобы включить постраничный просмотр, перестройте индекс в конфигураторе. Сейчас список ограничен."
+
+msgid "To sort by this field, rebuild the index in the configurator."
+msgstr "Чтобы сортировать по этому полю, перестройте индекс в конфигураторе."
+
+msgid "Map"
+msgstr "Карта"
+
+msgid "Sort by date"
+msgstr "Сортировать по дате"
+
+msgid "Creation order"
+msgstr "Порядок создания"
+
+msgid "Newest first"
+msgstr "Сначала новые"
+
+msgid "Oldest first"
+msgstr "Сначала старые"
+
+msgid "Sort"
+msgstr "Сортировать"
+
+msgid "Search without a text index scans the class."
+msgstr "Поиск без текстового индекса просматривает все узлы класса."
+
+msgid "Semantic search returns at most the configured candidate limit; the paging default is 1000."
+msgstr "Семантический поиск ограничен числом кандидатов в настройках индекса; по умолчанию для страниц — до 1000."
+
+#: editor_routes.py
+#, python-format
+msgid "Copy of %(name)s"
+msgstr "Копия %(name)s"
+
+#: editor_routes.py
+msgid "Profile copied"
+msgstr "Профиль скопирован"
+
+#: templates/users_manage.html
+msgid "Full data access"
+msgstr "Полный доступ к данным"
+
+#: templates/users_manage.html
+msgid "All data of permitted configurations without profile or RLS restrictions"
+msgstr "Все данные разрешённых конфигураций без ограничений профилей и RLS"
+
+msgid "System user"
+msgstr "Системный пользователь"
+
+msgid "System fields _id, name and login are read-only. Define additional application fields here."
+msgstr "Системные поля _id, name и login доступны только для чтения. Здесь можно задать дополнительные прикладные реквизиты."
+
+msgid "Edit system user application fields"
+msgstr "Изменять прикладные поля системного пользователя"

@@ -1,13 +1,6 @@
 {% extends "client/base.html" %}
 {% block content %}
 
-<link rel="stylesheet" href="{{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css') }}">
-<script src="{{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js') }}"></script>
-<script src="{{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js') }}"></script>
-<script src="{{ asset_url('https://cdn.jsdelivr.net/gh/WebCoder49/code-input@2.3/code-input.min.js') }}"></script>
-<link rel="stylesheet" href="{{ asset_url('https://cdn.jsdelivr.net/gh/WebCoder49/code-input@2.3/code-input.min.css') }}">
-<script src="{{ asset_url('https://cdn.jsdelivr.net/gh/WebCoder49/code-input@2.3/plugins/indent.min.js') }}"></script>
-
 {% if section_form_mode|default(false) %}
 <style>
   /* Embedded section form: render only the actual form surface. The parent
@@ -675,10 +668,19 @@
   }
 
   .nl-node-form-side{width:300px;flex:0 0 300px;position:sticky;top:12px;align-self:flex-start;}
-  .nl-projection-layout .nl-node-form-side{width:350px;flex-basis:350px;}
+  .nl-projection-layout .nl-node-form-side{
+    width:var(--nl-projection-side-width,380px);min-width:280px;max-width:60%;flex:0 0 auto;
+  }
+  .nl-projection-resize{
+    position:absolute;inset:0 auto 0 -14px;width:12px;cursor:col-resize;touch-action:none;
+    display:flex;align-items:flex-start;justify-content:center;padding-top:12px;
+  }
+  .nl-projection-resize::before{content:"";width:3px;height:36px;border-radius:4px;background:#b8c5d6;}
+  .nl-projection-resize:hover::before,.nl-projection-resize:focus-visible::before{background:#234e96;}
   @media(max-width:700px){
     .nl-projection-layout{flex-direction:column;}
-    .nl-projection-layout .nl-node-form-side{width:100%;flex:0 0 auto;position:static;}
+    .nl-projection-layout .nl-node-form-side{width:100%;min-width:0;max-width:100%;position:static;}
+    .nl-projection-resize{display:none;}
   }
   .nl-projection-settings #webRoot{
     max-height:58vh;
@@ -691,11 +693,38 @@
     padding:1rem;
     min-height:70vh;
   }
+  {% if is_projection %}
+  @media print{
+    @page{size:A4 landscape;margin:10mm;}
+    body > :not(.container-fluid),body > .container-fluid > :not(.nl-projection-layout),
+    .nl-projection-layout > .nl-node-form-side,#projectionMainStatus,.nl-projection-export{display:none!important;}
+    body > .container-fluid{margin:0!important;padding:0!important;}
+    .nl-projection-layout,#projectionReport{display:block!important;min-height:0;border:0;}
+    #projectionReport{print-color-adjust:exact;}
+    #projectionReport > .card-header{padding:0 0 .4rem!important;break-after:avoid;}
+    #projectionReport > .card-body{padding:0!important;overflow:visible;}
+    #projectionReport :is(.nl-kanban-board,.nl-node-list-wrap,.nl-html-projection-wrap,.nl-diagram-wrap,.nl-schedule-wrap,.nl-gantt-wrap){
+      min-height:0;max-height:none;overflow:visible;
+    }
+    #projectionReport :is(.nl-node-list-header,.nl-html-projection-header,.nl-diagram-header,.nl-diagram-meta,.nl-schedule-toolbar,.nl-gantt-toolbar){position:static;break-after:avoid;}
+    #htmlProjectionRoot{zoom:.9;}
+    #htmlProjectionRoot :is(.table-responsive,.scroll,[style*="overflow-x:"]){overflow:visible!important;}
+    #htmlProjectionRoot tr,#projectionReport :is(.nl-node-list-card,.nl-kanban-card){break-inside:avoid;}
+    #projectionReport .nl-kanban-board{display:block;}
+    #projectionReport .nl-kanban-column{display:block;margin:.5rem 0;}
+    #projectionReport .nl-kanban-column-head{break-after:avoid;}
+    #projectionReport .nl-kanban-column-body{min-height:0;}
+    #projectionReport :is(.nl-diagram-board,.nl-schedule-board,.nl-gantt-board){
+      min-width:0;min-height:0;zoom:var(--nl-projection-print-scale,1);
+    }
+  }
+  {% else %}
   @media print{
     body *{ visibility:hidden; }
     #printFormPreview, #printFormPreview *{ visibility:visible; }
     #printFormPreview{ position:absolute; left:0; top:0; width:100%; border:0; padding:0; }
   }
+  {% endif %}
 
   .nl-runprogress-overlay{
     position:fixed;
@@ -738,22 +767,51 @@
     <span class="badge text-bg-light border"><i class="bi bi-database me-1"></i>{{ repo.display_name or repo.name }}</span>
     <span class="badge text-bg-light border"><i class="bi bi-box me-1"></i>{{ class_name }}</span>
     <span class="badge text-bg-light border"><i class="bi bi-hash me-1"></i>id: {{ node_id }}</span>
+    {% if exchange_conflicts and not is_projection %}<a class="badge text-bg-warning" href="#exchange-conflicts">Конфликт обмена</a>{% endif %}
   </div>
   <div class="d-flex align-items-center justify-content-end gap-2 flex-wrap ms-auto">
-    {% if (use_standard_commands or is_projection) and not is_print_form %}
+    {% if use_standard_commands and not is_projection and not is_print_form %}
       <button id="btnSaveClose" class="btn btn-sm btn-save-close" type="button"><i class="bi bi-check2-circle me-1"></i>{{ _('Save and close') }}</button>
       <button id="btnSave" class="btn btn-sm btn-outline-secondary" type="button"><i class="bi bi-save2 me-1"></i>{{ _('Save') }}</button>
     {% endif %}
     <button id="btnClose" class="btn btn-sm btn-outline-secondary" type="button"><i class="bi bi-x-lg me-1"></i>{{ _('Close') }}</button>
+    {% if not is_projection %}
     <div class="dropdown">
       <button class="btn btn-sm btn-outline-secondary dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false" aria-label="{{ _('More actions') }}"><i class="bi bi-three-dots"></i></button>
       <ul class="dropdown-menu dropdown-menu-end">
-        {% if use_standard_commands and not is_custom_process %}<li><button id="btnDelete" class="dropdown-item text-danger" type="button"><i class="bi bi-trash3 me-2"></i>{{ _('Delete') }}</button></li>{% endif %}
-        <li><button id="btnSaveSolo" class="dropdown-item" type="button"><i class="bi bi-download me-2"></i>{{_('Save to Solo')}}</button></li>
+        {% if use_standard_commands and not is_custom_process and not system_user_source|default(false) %}<li><button id="btnDelete" class="dropdown-item text-danger" type="button"><i class="bi bi-trash3 me-2"></i>{{ _('Delete') }}</button></li>{% endif %}
+        {% if not system_user_source|default(false) %}<li><button id="btnSaveSolo" class="dropdown-item" type="button"><i class="bi bi-download me-2"></i>{{_('Save to Solo')}}</button></li>{% endif %}
       </ul>
     </div>
+    {% endif %}
   </div>
 </div>
+
+{% if exchange_conflicts and not is_projection %}
+  <section class="alert alert-warning" id="exchange-conflicts" aria-label="Конфликты обмена">
+    <h2 class="h6 mb-2">Конфликт обмена</h2>
+    {% for conflict in exchange_conflicts %}
+      <details class="mb-2">
+        <summary>Разрешить · {{ conflict.peer }} · {{ conflict.reason }}</summary>
+        {% if conflict.candidate is not none %}
+          <div class="row mt-2">
+            <div class="col-lg-6"><p class="mb-1">Текущая версия {{ conflict.version }}</p><pre class="border rounded p-2 text-wrap" style="max-height:18rem;overflow:auto">{{ conflict.current | tojson(indent=2) }}</pre></div>
+            <div class="col-lg-6"><p class="mb-1">Присланная версия</p><pre class="border rounded p-2 text-wrap" style="max-height:18rem;overflow:auto">{{ conflict.candidate | tojson(indent=2) }}</pre></div>
+          </div>
+        {% endif %}
+        {% if conflict.can_keep or conflict.can_accept %}
+          <form method="post" action="{{ url_for('client.resolve_exchange_conflict', config_uid=repo.config_uid, class_name=class_name, node_id=node_id) }}" class="d-flex gap-2 flex-wrap">
+            <input type="hidden" name="csrf" value="{{ exchange_csrf }}">
+            <input type="hidden" name="conflict" value="{{ conflict.id }}">
+            <input type="hidden" name="reviewed_version" value="{{ conflict.version }}">
+            {% if conflict.can_accept %}<button class="btn btn-sm btn-primary" name="decision" value="apply">Принять присланную версию</button>{% endif %}
+            {% if conflict.can_keep %}<button class="btn btn-sm btn-outline-secondary" name="decision" value="keep">Оставить текущую версию</button>{% endif %}
+          </form>
+        {% endif %}
+      </details>
+    {% endfor %}
+  </section>
+{% endif %}
 
 {% if error %}
   <div class="alert alert-danger"><b>Error:</b> {{ error }}</div>
@@ -783,10 +841,18 @@
         </div>
       </div>
     {% elif is_projection %}
-      <div class="card nl-projection-shell">
-        <div class="card-header d-flex justify-content-between align-items-center gap-2 py-2">
+      <div id="projectionReport" class="card nl-projection-shell">
+        <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2 py-2">
           <div class="fw-semibold">{{ class_obj.display_name or class_obj.caption or class_obj.title or class_name }}</div>
-          <span id="projectionMainStatus" class="text-muted small"></span>
+          <div class="d-flex align-items-center gap-2">
+            <span id="projectionMainStatus" class="text-muted small"></span>
+            <div class="dropdown nl-projection-export">
+              <button id="btnProjectionExport" class="btn btn-sm btn-outline-primary dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">{{ _('Export') }}</button>
+              <ul class="dropdown-menu dropdown-menu-end" aria-labelledby="btnProjectionExport">
+                <li><button id="btnProjectionPdf" class="dropdown-item" type="button"><i class="bi bi-file-earmark-pdf me-2" aria-hidden="true"></i>{{ _('To PDF') }}</button></li>
+              </ul>
+            </div>
+          </div>
         </div>
         <div class="card-body p-2">
           {% if projection_type == 'kanban_projection' %}
@@ -858,7 +924,9 @@
       <div class="tab-pane fade show active" id="pane-form" role="tabpanel">
         {% if layout_html %}
           <!-- onShowWeb / onShow layout -->
+          {% if system_user_readonly|default(false) %}<fieldset disabled>{% endif %}
           <div id="webRoot">{{ layout_html | safe }}</div>
+          {% if system_user_readonly|default(false) %}</fieldset>{% endif %}
         {% elif extension_managed|default(false) %}
           {# A client-added class is itself the form definition.  An empty
              layout therefore means "empty extensible form", not "edit JSON". #}
@@ -866,7 +934,7 @@
         {% else %}
           <!-- raw _data editor (fallback / when no layout) -->
           <div class="mb-2 text-muted small">_data (JSON)</div>
-          <textarea id="dataJson" class="form-control font-monospace" rows="20">{{ data_json | e }}</textarea>
+          <textarea id="dataJson" class="form-control font-monospace" rows="20" {% if system_user_readonly|default(false) %}readonly{% endif %}>{{ data_json | e }}</textarea>
           <div class="text-muted small mt-2">
             {% if not use_standard_commands %}
               {{ _('There are no standard commands for this class, only JSON editing is available.') }}
@@ -968,7 +1036,11 @@
   {% if is_projection or is_print_form or print_forms_for_class %}
   {% set projection_timer = 0 %}
   {% if node_data is mapping %}{% set projection_timer = (node_data.get('_projection_timer') or 0)|float %}{% endif %}
-  <div class="nl-node-form-side">
+  <div class="nl-node-form-side"{% if is_projection %} id="projectionSide"{% endif %}>
+    {% if is_projection %}
+      <div id="projectionResize" class="nl-projection-resize" role="separator" tabindex="0" aria-orientation="vertical"
+           aria-label="{{ _('Resize settings panel') }}" aria-controls="projectionSide" aria-valuenow="50" title="{{ _('Resize settings panel') }}"></div>
+    {% endif %}
     <div>
       {% if is_projection and layout_html %}
         <div class="card mb-3 nl-projection-settings">
@@ -994,7 +1066,7 @@
           {% endif %}
         {% endif %}
 
-        {% if print_forms_for_class and not is_print_form %}
+        {% if print_forms_for_class and not is_projection and not is_print_form %}
           <div class="dropdown d-grid">
             <button class="btn btn-sm btn-outline-primary dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">
               {{ _('Print') }}
@@ -1012,9 +1084,9 @@
           </div>
         {% endif %}
 
-        {% if (use_standard_commands or is_projection) and not is_print_form %}
+        {% if use_standard_commands and not is_projection and not is_print_form %}
           {% if extension_managed|default(false) %}<button id="btnNrawExport" class="btn btn-sm btn-outline-success" type="button" title="Save or share .nraw">{{ _('Save / share') }} .nraw</button>{% endif %}
-          {% if use_standard_commands and show_register_command %}
+          {% if show_register_command %}
             <button id="btnRegister" class="btn btn-sm btn-outline-primary" type="button"
                     {% if not default_room_uid %}disabled title="No Room specified"{% endif %}>
               {{_('Register')}}
@@ -1351,15 +1423,27 @@ function nlCodeFrameStatus(frame, text, level){
   st.textContent = text || '';
   st.className = 'small mt-1 ' + (level === 'danger' ? 'text-danger' : (level === 'success' ? 'text-success' : 'text-muted'));
 }
-function nlEnsureCodeInputTemplate(){
-  if (!window.codeInput || !window.Prism) return false;
-  if (!window.__nlCodeInputTemplateRegistered) {
-    try {
-      codeInput.registerTemplate('syntax-highlighted', codeInput.templates.prism(Prism, [new codeInput.plugins.Indent(true, 4)]));
-    } catch(e) {}
-    window.__nlCodeInputTemplateRegistered = true;
+let nlCodeFrameAssetsPromise;
+function nlLoadCodeFrameAssets(){
+  if (!nlCodeFrameAssetsPromise) {
+    const css = document.createElement('link');
+    css.rel = 'stylesheet';
+    css.href = {{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css')|tojson }};
+    document.head.appendChild(css);
+    const loadScript = src => new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = src;
+      script.onload = resolve;
+      script.onerror = reject;
+      document.head.appendChild(script);
+    });
+    nlCodeFrameAssetsPromise = loadScript({{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js')|tojson }})
+      .then(() => loadScript({{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/plugins/autoloader/prism-autoloader.min.js')|tojson }}))
+      .then(() => {
+        document.querySelectorAll('[data-nl-codeframe="1"]').forEach(nlCodeFrameRenderHighlight);
+      }).catch(() => { /* The plain-text editor remains usable offline. */ });
   }
-  return true;
+  return nlCodeFrameAssetsPromise;
 }
 function nlCodeFrameEditor(frame){
   return frame ? frame.querySelector('textarea.nl-codeframe-editor') : null;
@@ -1506,6 +1590,7 @@ function bindCodeFrames(root){
     }
     const activate = () => {
       if (frame.offsetParent === null) return;
+      nlLoadCodeFrameAssets();
       if (!frame.__nl_loaded) nlLoadCodeFrame(frame);
     };
     frame.__nl_activate = activate;
@@ -2064,7 +2149,10 @@ function nlInitChat(){
       nlChatConnectWs();
     });
   }
-  nlChatConnectWs();
+  if (tab && tab.classList.contains('active')) {
+    nlChatLoad();
+    nlChatConnectWs();
+  }
 }
 
 function _winSafe(s){
@@ -2506,6 +2594,15 @@ function nlApplyTemplateAttr(el, name, tpl){
       if (el.tagName === 'IMG') el.setAttribute('src', s);
       return;
     case 'value':
+      if (el.type === 'date') {
+        const path = String(el.getAttribute('data-path') || el.getAttribute('data-id') || '').trim();
+        const data = nlGetTemplateDataCtx(el);
+        const values = [val, nlGetByPath(data, `${path}_d`), nlGetByPath(data, `_d${path}`)];
+        const iso = values.map(x => String(x ?? '').match(/^\s*(\d{4}-\d{2}-\d{2})/)).find(Boolean);
+        const dateValue = iso ? iso[1] : '';
+        if (document.activeElement !== el) el.value = dateValue;
+        return;
+      }
       if ('value' in el && document.activeElement !== el) el.value = s;
       else el.setAttribute('value', s);
       return;
@@ -2560,7 +2657,13 @@ function nlRefreshBoundInputs(opts){
         if (!!el.checked !== b) el.checked = b;
       } else {
         let sv = (v == null) ? '' : String(v);
-        if (el.matches('.nl-period-date') && /^\d{4}-\d{2}-\d{2}/.test(sv)) sv = sv.slice(0, 10);
+        if (el.type === 'date') {
+          const row = el.closest('[data-nl-inline-node-row="1"]');
+          const data = row ? inlineNodeRowData(row) : _data;
+          const candidates = [nlGetByPath(data, path), nlGetByPath(data, `${path}_d`), nlGetByPath(data, `_d${path}`)];
+          const iso = candidates.map(x => String(x ?? '').match(/^\s*(\d{4}-\d{2}-\d{2})/)).find(Boolean);
+          sv = iso ? iso[1] : '';
+        }
         if (el.value !== sv) el.value = sv;
       }
     } catch(_) {}
@@ -2607,6 +2710,12 @@ function nlRefreshUI(){
   // 3. Обновляем обычные bind-inputs, но НЕ внутри virtual/dataset tables
   nlRefreshBoundInputs({
     skipInside: '[data-nl-virtual-table="1"], [data-nl-dataset-table="1"], .nl-node-row, .nl-cover-runtime'
+  });
+  if (window.nlMapUpdate) root.querySelectorAll('[data-nl-map="1"]').forEach(map => {
+    if (isInsideSpecialTable(map)) return;
+    const data = nlGetTemplateDataCtx(map);
+    const points = nlGetByPath(data, map.dataset.nlMapPath || map.dataset.nlMapId);
+    if (Array.isArray(points)) window.nlMapUpdate(map, points);
   });
 
   // 4. Спец-таблицы рендерим отдельно, их DOM не трогаем общим refresh
@@ -2977,6 +3086,8 @@ function updateLocalDataFromElement(el){
       const iso = String(el.value || "").trim();
       setByPath(nlGetDataCtx(), `_d${lid}`, iso || null);
       p.extra.push({ path: `_d${lid}`, value: iso || null });
+      setByPath(nlGetDataCtx(), `${lid}_d`, iso ? `${iso}T00:00:00` : null);
+      p.extra.push({ path: `${lid}_d`, value: iso ? `${iso}T00:00:00` : null });
     }
   }
 
@@ -4422,8 +4533,46 @@ function handleProjectionCommandResponse(j, payload){
   if (listener === "onRunProjection") return;
   window.setTimeout(() => loadProjection({skipRun:false, source:"response"}), 0);
 }
+function bindProjectionResize(){
+  const handle = document.getElementById("projectionResize");
+  const side = document.getElementById("projectionSide");
+  if (!handle || !side) return;
+  const layout = side.parentElement;
+  let drag = null;
+  const resize = width => side.style.setProperty("--nl-projection-side-width", `${Math.max(0, width)}px`);
+  new ResizeObserver(() => {
+    if (layout.clientWidth) handle.setAttribute("aria-valuenow", Math.round(100 * side.offsetWidth / layout.clientWidth));
+  }).observe(side);
+  handle.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || drag) return;
+    event.preventDefault();
+    handle.focus({preventScroll:true});
+    handle.setPointerCapture(event.pointerId);
+    drag = {id:event.pointerId, x:event.clientX, width:side.offsetWidth};
+  });
+  handle.addEventListener("pointermove", event => {
+    if (drag?.id === event.pointerId) resize(drag.width + drag.x - event.clientX);
+  });
+  handle.addEventListener("lostpointercapture", event => {
+    if (drag?.id === event.pointerId) drag = null;
+  });
+  handle.addEventListener("keydown", event => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    resize(side.offsetWidth + (event.key === "ArrowLeft" ? 16 : -16));
+  });
+}
 function initProjection(){
   if (!IS_PROJECTION) return;
+  bindProjectionResize();
+  document.getElementById("btnProjectionPdf")?.addEventListener("click", () => window.print());
+  window.addEventListener("beforeprint", () => {
+    const board = document.querySelector("#projectionReport :is(.nl-diagram-board,.nl-schedule-board,.nl-gantt-board)");
+    if (!board) return;
+    // Fit positioned charts within the landscape page, with room for their headers.
+    const scale = Math.min(1, 1040 / board.offsetWidth, 640 / board.offsetHeight);
+    board.style.setProperty("--nl-projection-print-scale", scale);
+  });
   projectionState.intervalMs = normalizeProjectionTimer((_data && _data._projection_timer) || 0);
   const btn = document.getElementById("btnProjectionRun");
   if (btn) btn.addEventListener("click", () => generateProjectionFromButton());
@@ -4600,7 +4749,7 @@ function bindClicks() {
       const groupsOnly = pickBtn.getAttribute("data-nl-groups-only") === "1";
 
       const inlineRow = pickBtn.closest('[data-nl-inline-node-row="1"]');
-      await openNodePickDialog(fieldId, kind, dsRaw, groupsOnly, inlineRow);
+      await openNodePickDialog(fieldId, kind, dsRaw, groupsOnly, inlineRow, pickBtn.dataset.nlIndexName || "", pickBtn.dataset.nlIndexValue || "");
       return;
     }
 
@@ -5152,6 +5301,7 @@ function nlExtAutoBase(type){
   if (type==='table') return 'TABLE';
   if (type==='tags') return 'TAGS';
   if (type==='geotag') return 'GEO';
+  if (type==='map_points') return 'MAP';
   return 'TEXT';
 }
 
@@ -5179,6 +5329,7 @@ function nlExtBuildField(type, id, nodeClassId){
   else if (type==='image') { f.type='ExtensionPicture'; f.height=180; f.caption=''; f.extension_show_caption=false; }
   else if (type==='tags') { f.type='ExtensionTags'; f.caption=''; f.extension_show_caption=false; }
   else if (type==='geotag') { f.type='ExtensionGeoTag'; }
+  else if (type==='map_points') { f.type='ExtensionMapPoints'; f.height=180; }
   else if (type==='table') {
     f.type='Table'; f.table=true; f.extension_table=true; f.table_header=[];
     f.virtual_node={layout:[],cover:[]};
@@ -5189,7 +5340,7 @@ function nlExtBuildField(type, id, nodeClassId){
 function nlExtInitFieldData(type,id){
   if (Object.prototype.hasOwnProperty.call(_data||{}, id)) return;
   if (type==='check') _data[id]=false;
-  else if (type==='table') _data[id]=[];
+  else if (type==='table' || type==='map_points') _data[id]=[];
   else if (type==='tags') { if(!Array.isArray(_data._tags)) _data._tags=[]; return; }
   else _data[id]='';
   if (type==='node' && !Object.prototype.hasOwnProperty.call(_data||{}, id+'_view')) _data[id+'_view']='';
@@ -5417,6 +5568,18 @@ function nlExtPositionPopover(pop,anchor,point){
   pop.style.left=`${x}px`; pop.style.top=`${y}px`;
   nlExtPopover=pop;
 }
+function nlExtFitSubmenu(item, submenu){
+  const display=submenu.style.display, visibility=submenu.style.visibility;
+  submenu.style.visibility='hidden'; submenu.style.display='block';
+  submenu.style.left=''; submenu.style.right=''; submenu.style.top='-6px';
+  let r=submenu.getBoundingClientRect();
+  if(r.right>window.innerWidth-8){ submenu.style.left='auto'; submenu.style.right='calc(100% - 2px)'; }
+  r=submenu.getBoundingClientRect();
+  if(r.left<8){ submenu.style.right='auto'; submenu.style.left=`${8-item.getBoundingClientRect().left}px`; }
+  r=submenu.getBoundingClientRect();
+  if(r.bottom>window.innerHeight-8) submenu.style.top=`${-6-Math.max(0,r.bottom-window.innerHeight+8)}px`;
+  submenu.style.display=display; submenu.style.visibility=visibility;
+}
 function nlExtMenuButton(label,onClick,submenu){
   if (submenu) {
     // A submenu parent is deliberately a div, not a <button>: nested buttons are
@@ -5424,9 +5587,12 @@ function nlExtMenuButton(label,onClick,submenu){
     const item=document.createElement('div'); item.className='nl-ext-menu-item nl-ext-menu-parent'; item.tabIndex=0;
     const span=document.createElement('span'); span.textContent=label; item.appendChild(span);
     const arr=document.createElement('span'); arr.className='nl-ext-menu-arrow'; arr.textContent='›'; item.appendChild(arr); item.appendChild(submenu);
+    item.addEventListener('mouseenter',()=>nlExtFitSubmenu(item,submenu));
+    item.addEventListener('focusin',()=>nlExtFitSubmenu(item,submenu));
     item.addEventListener('click',e=>{
       if (e.target.closest('.nl-ext-submenu')) return;
       e.preventDefault(); e.stopPropagation();
+      nlExtFitSubmenu(item,submenu);
       submenu.style.display = submenu.style.display==='block' ? '' : 'block';
     });
     item.addEventListener('keydown',e=>{
@@ -5450,6 +5616,7 @@ const NL_EXT_TYPES=[
   ['node', {{ _('Node')|tojson }}],
   ['image', {{ _('Image')|tojson }}],
   ['geotag', {{ _('Геометка')|tojson }}],
+  ['map_points', {{ _('Map')|tojson }}],
   ['tags', {{ _('Tags')|tojson }}],
   ['table', {{ _('Table')|tojson }}]
 ];
@@ -5901,6 +6068,8 @@ function nlExtRefreshInlineActions(){
   if(root) nlExtDecorateInlineActions(root);
 }
 
+// Storage for pictures added in client extensions: "server" or "s3".
+const EXTENSION_PICTURE_SYNC = "server";
 function nlExtBindPictureFields(root){
   root.querySelectorAll('.nl-extension-picture[data-nl-extension-picture="1"]').forEach(box=>{
     const path=String(box.dataset.path||''); const input=box.querySelector('.nl-extension-picture-file'); if(!path||!input) return;
@@ -5918,7 +6087,10 @@ function nlExtBindPictureFields(root){
     input.addEventListener('change',async()=>{
       const f=input.files&&input.files[0]; if(!f) return;
       try {
-        const saved=await apiUserfilesUpload(f, true); _data[path]=saved; nlExtSyncAdminJson();
+        const useS3=EXTENSION_PICTURE_SYNC==='s3';
+        const saved=await apiUserfilesUpload(f, useS3, !useS3);
+        _data[path]=saved.startsWith('http') ? saved : window.location.origin+'/api/userfiles/'+encodeURIComponent(CONFIG_UID)+'/raw/'+encodeURIComponent(saved);
+        nlExtSyncAdminJson();
         const ok=await doSave(); if(ok) window.location.reload();
       } catch(err) { if(window.message) window.message(String(err),'danger'); }
     });
@@ -6071,10 +6243,11 @@ function nlExtBindGestures(root){
 }
 
 function nlInitExtensionEditor(){
-  if (IS_PRINT_FORM) return;
   const root=document.getElementById('webRoot'); if(!root) return;
+  if (IS_READ_ONLY || IS_PRINT_FORM) root.dataset.nlMapReadOnly = '1';
+  if (IS_PRINT_FORM || IS_PROJECTION) return;
   const ext=nlExtensionFieldRows();
-  const hasExtensionForm=EXTENSION_MANAGED || (ext.rows||[]).length>0;
+  const hasExtensionForm=CAN_EXTEND_NODE || EXTENSION_MANAGED || (ext.rows||[]).length>0;
   if(!hasExtensionForm) return;
 
   // The configuration flag controls structure editing only. Existing extension
@@ -6100,6 +6273,40 @@ function nlInitExtensionEditor(){
   window.addEventListener('resize',()=>nlExtClosePopover());
   window.addEventListener('scroll',()=>nlExtClosePopover(),true);
 }
+
+document.addEventListener('noda-map-add', async (event) => {
+  const map = event.target;
+  if (IS_READ_ONLY || !map || map.dataset.nlMapEdit !== '1') return;
+  const id = String(map.dataset.nlMapId || '').trim();
+  if (!id) return;
+  const previous = Array.isArray(_data[id]) ? _data[id].slice() : [];
+  const points = previous.slice();
+  points.push({id:'flag_' + nlExtUuid(), type:'point', lat:event.detail.lat, lon:event.detail.lon, text:event.detail.text || ''});
+  _data[id] = points;
+  nlExtSyncAdminJson();
+  if (window.nlMapUpdate) window.nlMapUpdate(map, points);
+  if (!await doSave()) {
+    _data[id] = previous;
+    nlExtSyncAdminJson();
+    if (window.nlMapUpdate) window.nlMapUpdate(map, previous);
+  }
+});
+document.addEventListener('noda-map-remove', async (event) => {
+  const map = event.target;
+  if (IS_READ_ONLY || !map || map.dataset.nlMapEdit !== '1') return;
+  const id = String(map.dataset.nlMapId || '').trim();
+  const index = Number(event.detail.index);
+  if (!id || !Array.isArray(_data[id]) || !Number.isInteger(index) || index < 0 || index >= _data[id].length) return;
+  const previous = _data[id].slice();
+  _data[id] = previous.filter((_, i) => i !== index);
+  nlExtSyncAdminJson();
+  if (window.nlMapUpdate) window.nlMapUpdate(map, _data[id]);
+  if (!await doSave()) {
+    _data[id] = previous;
+    nlExtSyncAdminJson();
+    if (window.nlMapUpdate) window.nlMapUpdate(map, previous);
+  }
+});
 
 
 let nlSaveInProgress = false;
@@ -6162,7 +6369,7 @@ async function nlSaveImpl(){
     const r = await fetch(API_SAVE, {
       method: "POST",
       headers: {"Content-Type":"application/json"},
-      body: JSON.stringify({repo_id: REPO_ID, class_name: CLASS_NAME, node_id: NODE_ID, data: data})
+      body: JSON.stringify({repo_id: REPO_ID, class_name: CLASS_NAME, node_id: NODE_ID, raw_node_id: IS_RAW_NODE ? DISCUSSION_NODE_ID : '', data: data})
     });
     const j = await r.json();
     if(!j.ok){
@@ -6172,6 +6379,7 @@ async function nlSaveImpl(){
       return false;
     }
     setSideStatus("saved");
+    if(EXTENSION_MANAGED && j.data) data=j.data;
     try { _data = JSON.parse(JSON.stringify(data || {})); } catch(_) { _data = data || {}; }
     const adminTa = document.getElementById("adminDataJson");
     if (adminTa) adminTa.__nl_dirty = false;
@@ -6599,10 +6807,21 @@ if(ta){
     }
   }
   async function post(url,body){
+    if(EXTENSION_MANAGED){
+      const actions={[API_STATE]:'state',[API_STATES]:'states',[API_FORMULA]:'formula',[API_FIELDS]:'fields',[API_CLASSES]:'classes'};
+      if(actions[url]){
+        body=Object.assign({},body||{},{raw_node_id:DISCUSSION_NODE_ID,action:actions[url]});
+        url='/client/api/extensions/reactive';
+      }
+    }
     const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify(body||{})});
     let j={};
     try{j=await r.json();}catch(_){}
     if(!r.ok || !j || j.ok===false) throw new Error((j&&j.error)||('HTTP '+r.status));
+    if(EXTENSION_MANAGED && j.formulas && typeof _data==='object'){
+      _data._extension_reactive_formulas=j.formulas;
+      _data._extension_reactive_async=j.async_flags||{};
+    }
     return j;
   }
   function validContext(el){
@@ -6628,6 +6847,10 @@ if(ta){
     return items;
   }
   async function localFields(el){
+    if(EXTENSION_MANAGED){
+      const j=await post('/client/api/extensions/reactive/fields',{raw_node_id:DISCUSSION_NODE_ID});
+      return Array.isArray(j.items)?j.items:[];
+    }
     const c=ctx(el);
     return await fieldsFor(c.repo_id,c.class_name,c.node_id);
   }
@@ -6738,12 +6961,17 @@ if(ta){
         return;
       }
       const c=ctx(el);
-      const u=new URL(API_CLASS_NODES_LOCAL,window.location.origin);
-      u.searchParams.set('repo_id',String(c.repo_id));
-      u.searchParams.set('class_name',className);
-      u.searchParams.set('limit','200');
-      const r=await fetch(u.toString(),{credentials:'same-origin'});
-      const j=await r.json();
+      let j;
+      if(EXTENSION_MANAGED){
+        j=await post('/client/api/extensions/reactive',{raw_node_id:DISCUSSION_NODE_ID,action:'nodes',class_name:className});
+      }else{
+        const u=new URL(API_CLASS_NODES_LOCAL,window.location.origin);
+        u.searchParams.set('repo_id',String(c.repo_id));
+        u.searchParams.set('class_name',className);
+        u.searchParams.set('limit','200');
+        const r=await fetch(u.toString(),{credentials:'same-origin'});
+        j=await r.json();
+      }
       for(const item of (j.items||[])){
         const raw=String(item._id||item.uid||'');
         const internal=raw.includes('$')?raw.split('$').pop():raw;
@@ -7111,7 +7339,7 @@ function ensureNodePickModal(){
   return document.getElementById("nlNodePickModal");
 }
 
-async function fetchNodesForPicker(kind, dsRaw, q, groupsOnly, cursor=null, order='desc'){
+async function fetchNodesForPicker(kind, dsRaw, q, groupsOnly, cursor=null, order='desc', indexName='', indexValue=''){
   q = String(q || "").trim();
 
   
@@ -7153,6 +7381,7 @@ async function fetchNodesForPicker(kind, dsRaw, q, groupsOnly, cursor=null, orde
     url.searchParams.set("order", order);
     if (cursor) url.searchParams.set("cursor", cursor);
     url.searchParams.set("hierarchy_mode", groupsOnly ? "groups" : "leaves");
+    if (indexName) { url.searchParams.set("index_name", indexName); url.searchParams.set("index_value", indexValue); }
     if (String(dsRaw || "").trim() === CLASS_NAME) url.searchParams.set("exclude_id", String(NODE_ID || ""));
 
     const r = await fetch(url.toString(), { credentials: "same-origin" });
@@ -7175,7 +7404,7 @@ async function fetchNodesForPicker(kind, dsRaw, q, groupsOnly, cursor=null, orde
   return {items:[], has_more:false, next_cursor:null};
 }
 
-async function openNodePickDialog(fieldId, kind, dsRaw, groupsOnly, inlineRow){
+async function openNodePickDialog(fieldId, kind, dsRaw, groupsOnly, inlineRow, indexName="", indexValue=""){
   const modalEl = ensureNodePickModal();
   const searchEl = document.getElementById("nlNodePickSearch");
   const listEl = document.getElementById("nlNodePickList");
@@ -7257,7 +7486,7 @@ async function openNodePickDialog(fieldId, kind, dsRaw, groupsOnly, inlineRow){
     const serial = ++requestSerial;
     prev.disabled = next.disabled = true;
     try {
-      const page = await fetchNodesForPicker(kind, dsRaw, searchEl.value, groupsOnly, cursors[pageNumber], orderEl.value);
+      const page = await fetchNodesForPicker(kind, dsRaw, searchEl.value, groupsOnly, cursors[pageNumber], orderEl.value, indexName, indexValue);
       if (serial !== requestSerial) return;
       render(page.items);
       orderEl.hidden = kind !== 'class' || (!page.order_supported && !searchEl.value.trim());

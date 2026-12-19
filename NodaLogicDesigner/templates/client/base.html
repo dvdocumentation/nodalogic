@@ -1,7 +1,8 @@
 <!DOCTYPE html>
-<html>
+<html lang="{{ client_ui_lang|default('en') }}">
 <head>
     <title>{{ title }}</title>
+    {% if workspace_tab_title %}<meta name="nl-workspace-tab-title" content="{{ workspace_tab_title }}">{% endif %}
     <link href="{{ asset_url('https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css') }}" rel="stylesheet">
     {% include 'favicon.html' %}
     <link rel="stylesheet"
@@ -31,6 +32,7 @@
 </style>
 </head>
 <body>
+{% if not workspace_embedded %}
 <nav class="navbar navbar-expand-lg navbar-light bg-light border-bottom">
   <div class="container-fluid">
     <a class="navbar-brand fw-bold d-flex align-items-baseline" href="{{ url_for('client.home') }}">
@@ -44,9 +46,6 @@
           <a href="{{ url_for('dashboard') }}" class="btn btn-sm btn-outline-primary me-3">{{ _('Designer') }}</a>
         {% endif %}
 
-        {% if trackers_available is defined and trackers_available and (current_user.can_designer or current_user.can_manage_servers) %}
-          <a class="btn btn-sm btn-outline-primary" href="{{ url_for('trackers.page') }}"><i class="bi bi-geo-alt"></i> {{ 'Trackers' if get_locale() == 'en' else 'Трекеры' }}</a>
-        {% endif %}
         <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('client.repos_manage') }}">{{_('Repo')}}</a>
         <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('client.client_settings') }}">{{_('Settings')}}</a>
         <form method="post" action="{{ url_for('client.repos_refresh_all') }}" class="d-inline">
@@ -55,7 +54,7 @@
 </button>
 <!-- message moved to toast / temporary button label -->
         </form>
-        <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('edit_profile') }}">{{ _('Profile') }}</a>
+        <a class="me-2" href="{{ url_for('edit_profile') }}"><i class="bi bi-person-circle"></i> {{ current_user.config_display_name or current_user.email }}</a>
         <a class="btn btn-sm btn-outline-danger" href="{{ url_for('logout') }}">{{_('Logout')}}</a>
       {% else %}
         <a class="btn btn-sm btn-outline-primary" href="{{ url_for('login') }}">{{_('Login')}}</a>
@@ -63,8 +62,9 @@
     </div>
   </div>
 </nav>
+{% endif %}
 
-<div class="container-fluid mt-4 px-4">
+<div class="container-fluid {{ 'p-3' if workspace_embedded else 'mt-4 px-4' }}">
     {% with messages = get_flashed_messages(with_categories=true) %}
         {% if messages %}
             {% for category, message in messages %}
@@ -97,6 +97,7 @@
 </div>
 
 <script src="{{ asset_url('https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js') }}"></script>
+<script src="{{ url_for('static', filename='noda_map.js') }}" defer></script>
 
 <div id="nlWindowWorkspace" aria-label="{{ _('Open windows') }}" style="display:none">
   <div class="nl-window-bar">
@@ -317,8 +318,8 @@ window.Dialog = function(spec, onResult){
   // do not bubble across iframe boundaries.
   if(window.parent!==window){
     const nativeOpen=window.open.bind(window);
-    window.nlOpenWindow=(url,name,features)=>{
-      try{if(window.top&&typeof window.top.nlOpenWindow==='function')return window.top.nlOpenWindow(url,name,features)}catch(_){}
+    window.nlOpenWindow=(url,name,features,initialLabel)=>{
+      try{if(window.top&&typeof window.top.nlOpenWindow==='function')return window.top.nlOpenWindow(url,name,features,initialLabel)}catch(_){}
       return nativeOpen(url,name,features);
     };
     window.open=(url,name,features)=>window.nlOpenWindow(url,name,features);
@@ -331,8 +332,14 @@ window.Dialog = function(spec, onResult){
       const url=getHref(a),target=getTarget(a);
       let internal=false;try{internal=new URL(url,location.href).origin===location.origin}catch(_){}
       if(!internal||(!isNode(url)&&(!target||target==='_self')))return;
-      ev.preventDefault();ev.stopPropagation();window.nlOpenWindow(url,target||'_blank');
+      ev.preventDefault();ev.stopPropagation();window.nlOpenWindow(url,target||'_blank',undefined,a.dataset.nlTabTitle||'');
     },true);
+    // Embedded node forms are usable once their DOM and scripts are ready.
+    // Photos and other subresources can continue loading in the visible frame.
+    if ({{ 'true' if workspace_embedded else 'false' }} && document.querySelector('meta[name="nl-workspace-tab-title"]')) {
+      const notifyReady=()=>window.parent.postMessage({type:'nl_workspace_form_ready',url:location.href},location.origin);
+      if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',notifyReady,{once:true});else notifyReady();
+    }
     return;
   }
   const workspace=document.getElementById('nlWindowWorkspace');
@@ -366,7 +373,19 @@ window.Dialog = function(spec, onResult){
     loadingTab=next;next.state='loading';next.loadGeneration=(next.loadGeneration||0)+1;updateLoading();
     recordOpenDiagnostic('tab-loading',{tabId:next.id,url:next.url});
     loadTimer=setTimeout(()=>{if(loadingTab===next){recordOpenDiagnostic('tab-load-timeout',{tabId:next.id,url:next.url});finishLoading(next,'failed')}},90000);
-    next.frame.src=next.url;
+    const frameUrl=new URL(next.url,location.href);
+    const sectionPath=frameUrl.pathname.match(/^\/client\/section\/(.+)$/);
+    if(sectionPath){
+      frameUrl.searchParams.set('workspace','1');
+      try{
+        const code=decodeURIComponent(sectionPath[1]);
+        const key=`noda.section.classes.${frameUrl.searchParams.get('config_uid')||'account'}.${code==='__empty__'?'':code}`;
+        const hidden=JSON.parse(localStorage.getItem(key)||'[]');
+        if(Array.isArray(hidden))frameUrl.searchParams.set('hidden_classes',JSON.stringify(hidden.filter(x=>typeof x==='string').sort()));
+      }catch(_){}
+    }
+    if(/^\/client\/(?:node|raw-node)\//.test(frameUrl.pathname))frameUrl.searchParams.set('workspace','1');
+    next.frame.src=frameUrl.href;
   }
   function queueLoad(t){
     if(loadingTab===t){clearTimeout(loadTimer);loadTimer=null;loadingTab=null;}
@@ -383,7 +402,7 @@ window.Dialog = function(spec, onResult){
   function captureAnchor(ev,owner){
     const a=ev.target.closest&&ev.target.closest('a[href],a');if(!a||ev.defaultPrevented||ev.button!==0||ev.ctrlKey||ev.metaKey||ev.shiftKey||ev.altKey)return;
     const url=anchorUrl(a),target=anchorTarget(a);if(!sameOrigin(url)||(!isNodeUrl(url)&&(!target||target==='_self')))return;
-    ev.preventDefault();ev.stopPropagation();recordOpenDiagnostic('anchor-captured',{url,name:target||'_blank'});window.nlOpenWindow(url,target||'_blank');
+    ev.preventDefault();ev.stopPropagation();recordOpenDiagnostic('anchor-captured',{url,name:target||'_blank'});window.nlOpenWindow(url,target||'_blank',undefined,a.dataset.nlTabTitle||'');
   }
   let diagnosticEvents=[];
   try{diagnosticEvents=JSON.parse(sessionStorage.getItem(diagnosticsKey)||'[]');if(!Array.isArray(diagnosticEvents))diagnosticEvents=[]}catch(_){}
@@ -444,22 +463,24 @@ window.Dialog = function(spec, onResult){
       } catch (_) {}
     }
   });
-  function addTab(url,name){
+  function addTab(url,name,initialLabel){
     const absolute=new URL(url,location.href).href;
     if(name&&name!=='_blank'){const old=tabs.find(t=>t.name===name);if(old){recordOpenDiagnostic('tab-reused',{name,url:absolute,previousUrl:old.url});if(old.url!==absolute){old.url=absolute;queueLoad(old)}activate(old.id);workspace.style.display='flex';return old.frame.contentWindow}}
     const id='nlw_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,7);
     const button=document.createElement('button');button.type='button';button.className='nl-window-tab';button.setAttribute('role','tab');button.setAttribute('aria-selected','false');
-    const label=document.createElement('span');label.className='nl-window-tab-label';label.textContent=name&&name!=='_blank'?name:(new URL(absolute).pathname.split('/').filter(Boolean).pop()||document.title);
+    const label=document.createElement('span');label.className='nl-window-tab-label';label.textContent=initialLabel||(name&&name!=='_blank'&&!/^\/client\/(?:node|raw-node)\//.test(new URL(absolute).pathname)?name:(new URL(absolute).pathname.split('/').filter(Boolean).pop()||document.title));
     const x=document.createElement('span');x.className='nl-window-tab-close';x.setAttribute('role','button');x.setAttribute('aria-label','{{ _('Close') }}');x.innerHTML='&times;';
     button.append(label,x);button.addEventListener('click',()=>activate(id));x.addEventListener('click',e=>{e.stopPropagation();removeTab(id)});
     const frame=document.createElement('iframe');frame.className='nl-window-frame';frame.name=name&&name!=='_blank'?name:id;frame.title=label.textContent;frame.setAttribute('allow','clipboard-read; clipboard-write');
     const tab={id,name:name&&name!=='_blank'?name:'',url:absolute,button,frame,state:'new'};tabs.push(tab);tabsEl.appendChild(button);framesEl.appendChild(frame);workspace.style.display='flex';recordOpenDiagnostic('tab-created',{name:name||'_blank',url:absolute,tabId:id});activate(id);
-    frame.addEventListener('load',async()=>{
+    tab.finishDocumentLoad=async()=>{
       if(!tabs.includes(tab)||tab.state==='new'||tab.state==='queued')return;
       const child=frame.contentWindow;
       const generation=tab.loadGeneration;
       let loadedDocument;
       try{if(child.location.href==='about:blank')return;loadedDocument=child.document;}catch(_){}
+      if(loadedDocument&&tab.readyDocument===loadedDocument&&tab.readyGeneration===generation)return;
+      tab.readyDocument=loadedDocument;tab.readyGeneration=generation;
       try{child.opener=window;}catch(_){}
       try{child.open=(url,name,features)=>window.nlOpenWindow(url,name,features);}catch(_){}
       try{Object.defineProperty(child,'close',{configurable:true,value:()=>removeTab(id)});}catch(_){try{child.close=()=>removeTab(id)}catch(__){}}
@@ -467,21 +488,24 @@ window.Dialog = function(spec, onResult){
         const style=child.document.createElement('style');style.textContent='body>nav.navbar{display:none!important} body>.container-fluid.mt-4{margin-top:0!important;padding:12px!important} .nl-menu-card{display:none!important} .row>.col-xl-3{display:none!important} .row>.col-xl-9{width:100%!important;flex:0 0 100%!important}';child.document.head.appendChild(style);
         child.document.addEventListener('click',ev=>captureAnchor(ev,child),true);
         child.document.addEventListener('keydown',ev=>{const key=ev.key==='F5'||((ev.ctrlKey||ev.metaKey)&&String(ev.key||'').toLowerCase()==='r');if(!key)return;ev.preventDefault();ev.stopPropagation();if(child.nlNodeSaving)return;try{child.location.reload()}catch(_){}},true);
-        if(child.document.title){label.textContent=child.document.title.replace(/^NodaLogic Client\s*[—–-]\s*/i,'');frame.title=label.textContent;persistTabs()}
+        const tabTitle=child.document.querySelector('meta[name="nl-workspace-tab-title"]')?.content
+          || child.document.title.replace(/^NodaLogic Client\s*[—–-]\s*/i,'');
+        if(tabTitle){label.textContent=tabTitle;frame.title=tabTitle;persistTabs()}
       }catch(_){}
       try{await child.nlWorkspaceInitialReady}catch(_){}
       if(!tabs.includes(tab)||tab.state==='queued'||generation!==tab.loadGeneration)return;
       try{if(loadedDocument&&child.document!==loadedDocument)return;}catch(_){}
       recordOpenDiagnostic('tab-loaded',{tabId:id,url:tab.url});finishLoading(tab,'ready');
-    });
+    };
+    frame.addEventListener('load',tab.finishDocumentLoad);
     queueLoad(tab);
     return frame.contentWindow;
   }
-  window.nlOpenWindow=(url,name,features)=>{
-    try{if(window.top&&window.top!==window&&typeof window.top.nlOpenWindow==='function')return window.top.nlOpenWindow(url,name,features)}catch(_){}
+  window.nlOpenWindow=(url,name,features,initialLabel)=>{
+    try{if(window.top&&window.top!==window&&typeof window.top.nlOpenWindow==='function')return window.top.nlOpenWindow(url,name,features,initialLabel)}catch(_){}
     let stack='';try{stack=(new Error()).stack||''}catch(_){}
     recordOpenDiagnostic('window-open-call',{url:String(url||''),name:String(name||''),stack:stack.split('\n').slice(1,5).join('\n')});
-    if(url&&sameOrigin(url))return addTab(url,name||'_blank');
+    if(url&&sameOrigin(url))return addTab(url,name||'_blank',initialLabel);
     recordOpenDiagnostic('external-window-fallback',{url:String(url||''),name:String(name||'')});
     return originalOpen(url,name,features);
   };
@@ -507,11 +531,18 @@ window.Dialog = function(spec, onResult){
       // The new tab hides its own sidebar; expand the visible sidebar here.
       if (subsections) window.bootstrap?.Collapse.getOrCreateInstance(subsections, {toggle:false}).show();
       recordOpenDiagnostic('menu-link-captured',{url:menuLink.href});
-      addTab(menuLink.href,'_blank');
+      addTab(menuLink.href,'_blank',menuLink.textContent.trim());
       return;
     }
     captureAnchor(e,window);
   },true);
+  window.addEventListener('message',e=>{
+    if(e.origin!==location.origin||e.data?.type!=='nl_workspace_form_ready')return;
+    const t=tabs.find(x=>x.frame.contentWindow===e.source);
+    if(!t)return;
+    try{if(e.source.location.href!==e.data.url||e.source.document.readyState==='loading')return;}catch(_){return;}
+    t.finishDocumentLoad();
+  });
   window.addEventListener('message',e=>{
     if(e.origin!==location.origin||!e.data||e.data.type!=='nl_close_window')return;
     const t=tabs.find(x=>x.frame.contentWindow===e.source);if(t)removeTab(t.id);
@@ -522,7 +553,7 @@ window.Dialog = function(spec, onResult){
     const restored=JSON.parse(sessionStorage.getItem(tabsStorageKey)||'null');
     if(restored&&Array.isArray(restored.tabs)&&restored.tabs.length){
       sessionStorage.removeItem(tabsStorageKey);
-      restored.tabs.forEach(t=>{if(t&&t.url&&sameOrigin(t.url))addTab(t.url,t.name||'_blank')});
+      restored.tabs.forEach(t=>{if(t&&t.url&&sameOrigin(t.url))addTab(t.url,t.name||'_blank',t.label)});
       const selected=tabs[Number(restored.activeIndex)];if(selected)activate(selected.id);
     }
   }catch(_){}

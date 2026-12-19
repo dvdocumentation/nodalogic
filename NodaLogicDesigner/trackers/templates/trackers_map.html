@@ -1,0 +1,42 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="strict-origin-when-cross-origin"><title>{{ title }}</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="anonymous">
+<style>
+*{box-sizing:border-box}body{margin:0;padding:12px;background:#fff;color:#172b46;font:14px system-ui,sans-serif}h2{font-size:20px;margin:0 0 10px}form{display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin:0 0 10px}label{display:flex;flex-direction:column;gap:3px;font-size:12px}input,select,button,.link{font:inherit;border:1px solid #d5dce5;border-radius:6px;padding:8px;background:white;color:#172b46}button{background:#234e96;color:white;border:0;cursor:pointer}.link{text-decoration:none;display:inline-block}#map{height:clamp(380px,65vh,680px);width:100%;border:1px solid #d5dce5;border-radius:8px;background:#e8edf2;overflow:hidden}#status{margin-top:8px;padding:8px;border:1px solid #d5dce5;border-radius:6px;overflow-wrap:anywhere}#map svg.fallback{width:100%;height:100%;display:block}small{color:#64748b}.legend{margin:8px 0;line-height:1.6}.err{color:#b91c1c}#map .leaflet-popup-content{white-space:pre-line}#map .leaflet-container{font-family:inherit}
+</style></head><body>
+<h2>{{ title }}</h2>
+<form method="get" id="filters">
+{% if devices is not none %}<label>Трекер<select name="device"><option value="">Все устройства</option>{% for d in devices %}<option value="{{ d.id }}" {% if selected==d.id %}selected{% endif %}>{{ d.name }}</option>{% endfor %}</select></label>{% endif %}
+<label>Режим<select name="mode" id="mode"><option value="current" {% if p.mode=='current' %}selected{% endif %}>Последняя позиция</option><option value="history" {% if p.mode=='history' %}selected{% endif %}>Маршрут за период</option></select></label>
+<label>Начало<input type="date" name="start" value="{{ p.start }}" required></label><label>Окончание<input type="date" name="end" value="{{ p.end }}" required></label><label>Часовой пояс<input name="zone" value="{{ p.zone }}" size="16" required></label>
+{% if diagnostic %}<input type="hidden" name="diagnostic" value="1">{% endif %}<button type="submit">Показать</button><button type="button" id="today">Сегодня</button>
+{% if diagnostic %}<a class="link" href="{{ request.path }}">Реальные данные</a>{% else %}<a class="link" href="{{ request.path }}?diagnostic=1">Тест карты</a>{% endif %}
+<a class="link" href="{{ request.full_path }}" target="_blank" rel="noopener">Открыть отдельно</a></form>
+{% if diagnostic %}<p>Диагностика: показаны три условные точки и одна линия. Они не относятся к сотрудникам.</p>{% endif %}
+{% if error %}<p class="err">{{ error }}. Исправьте период или часовой пояс и повторите.</p>{% endif %}
+<div id="map" aria-label="Карта"></div><div id="status" role="status">Загрузка Leaflet…</div>
+<div class="legend">{% if p.mode=='history' %}Цвет линии соответствует трекеру. Отрезки соединяют реальные замеры по времени, это не маршрут по дорогам.{% else %}Зелёный — свежая точка, оранжевый — низкая точность, серый — старая точка или неудачный замер.{% endif %} Синий — объект обслуживания.</div>
+<small>Выбранных замеров: {{ stats.points }} · источников с координатами: {{ stats.trackers }} · неудачных замеров: {{ stats.failed }}. Время в данных — UTC, границы периода — {{ p.zone }}.</small>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin="anonymous"></script>
+<script>
+'use strict';
+const items={{ objects|tojson }};
+const status=document.getElementById('status'), host=document.getElementById('map');
+const f=document.getElementById('filters');
+function modeFields(){const current=f.elements.mode.value==='current'; for(const k of ['start','end']) f.elements[k].disabled=current;}
+f.elements.mode.addEventListener('change',modeFields);modeFields();
+document.getElementById('today').addEventListener('click',()=>{f.elements.mode.value='history';modeFields();try{const p=new Intl.DateTimeFormat('en-CA',{timeZone:f.elements.zone.value,year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());const d=Object.fromEntries(p.map(x=>[x.type,x.value]));f.elements.start.value=f.elements.end.value=d.year+'-'+d.month+'-'+d.day;}catch(e){status.textContent='Некорректный часовой пояс';return;}f.submit();});
+function points(){return items.flatMap(x=>x.type==='polyline'?x.points:(x.type==='point'?[[x.latitude,x.longitude]]:[]));}
+function description(x){return [x.label||x.text,x.fix_at?'GPS UTC: '+x.fix_at:'',x.accuracy!=null?'Точность: ±'+x.accuracy+' м':'',x.provider?'Провайдер: '+x.provider:'',x.received_at?'Получено UTC: '+x.received_at:''].filter(Boolean).join('\n');}
+function svgFallback(reason){host.replaceChildren();const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg');svg.setAttribute('viewBox','0 0 800 440');svg.classList.add('fallback');host.append(svg);const ps=points();if(ps.length){let mnX=Infinity,mxX=-Infinity,mnY=Infinity,mxY=-Infinity;for(const p of ps){mnX=Math.min(mnX,p[1]);mxX=Math.max(mxX,p[1]);mnY=Math.min(mnY,p[0]);mxY=Math.max(mxY,p[0]);}const dx=Math.max(mxX-mnX,0.001),dy=Math.max(mxY-mnY,0.001);const project=p=>[40+(p[1]-mnX)/dx*720,400-(p[0]-mnY)/dy*360];for(const x of items){if(x.type==='polyline'){const line=document.createElementNS(ns,'polyline');line.setAttribute('points',x.points.map(p=>project(p).join(',')).join(' '));line.setAttribute('stroke',x.color);line.setAttribute('stroke-width','3');line.setAttribute('fill','none');svg.append(line);}else if(x.type==='point'){const p=project([x.latitude,x.longitude]),c=document.createElementNS(ns,'circle'),t=document.createElementNS(ns,'title');c.setAttribute('cx',p[0]);c.setAttribute('cy',p[1]);c.setAttribute('r','5');c.setAttribute('fill',x.color);t.textContent=description(x);c.append(t);svg.append(c);}}}status.textContent=reason+' · Показана схема координат без картографической подложки (не в масштабе). Точек: '+items.filter(x=>x.type==='point').length;}
+try{
+ if(typeof L==='undefined'){svgFallback('Leaflet не загрузился: проверьте доступ к cdnjs.cloudflare.com, CSP и консоль браузера.');}
+ else{
+ const probe=document.createElement('div');probe.className='leaflet-tile';host.append(probe);const cssOk=getComputedStyle(probe).position==='absolute';probe.remove();if(!cssOk)throw new Error('Leaflet CSS не загрузился (проверьте Network, CSP или SRI)');
+ const map=L.map(host,{preferCanvas:true}).setView([55.75,37.62],10);let errors=0,loaded=0;
+ function report(){status.textContent='Leaflet '+L.version+' · CSS OK · тайлов загружено: '+loaded+' · ошибок: '+errors+' · объектов: '+items.length+(errors?' · Проверьте Network: tile.openstreetmap.org и Referer.':'')+(items.length?'':' · Нет координат за выбранный период.');}
+ L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,referrerPolicy:'strict-origin-when-cross-origin',attribution:'&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors'}).on('tileload',()=>{loaded++;report();}).on('tileerror',()=>{errors++;report();}).addTo(map);
+ for(const x of items){if(x.type==='polyline'){L.polyline(x.points,{color:x.color,weight:3}).addTo(map);}else if(x.type==='circle'){L.circle([x.latitude,x.longitude],{radius:x.radius,color:x.color,weight:1,fillOpacity:.07}).addTo(map);}else if(x.type==='point'){const marker=L.circleMarker([x.latitude,x.longitude],{radius:x.kind==='sample'?5:9,color:x.color,weight:2,fillOpacity:.85}).addTo(map);const label=document.createElement('span');label.textContent=description(x);marker.bindPopup(label);if(x.kind!=='sample'){const tip=document.createElement('span');tip.textContent=x.text||'';marker.bindTooltip(tip,{direction:'top'});}}}
+ const ps=points();if(ps.length)map.fitBounds(ps,{padding:[30,30],maxZoom:15});report();if(typeof ResizeObserver!=='undefined')new ResizeObserver(()=>map.invalidateSize({pan:false})).observe(host);window.addEventListener('load',()=>map.invalidateSize());
+ }
+}catch(e){svgFallback('Ошибка инициализации карты: '+e.message);}
+</script></body></html>

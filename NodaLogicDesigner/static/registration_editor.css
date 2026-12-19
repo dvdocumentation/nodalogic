@@ -1,0 +1,44 @@
+.registration-editor {
+    position: relative;
+}
+
+.registration-editor textarea,
+.registration-editor pre.registration-highlight,
+.registration-editor pre.registration-highlight code {
+    font: 0.875rem/1.5 var(--bs-font-monospace);
+    letter-spacing: normal;
+    tab-size: 4;
+    white-space: pre;
+    overflow-wrap: normal;
+    word-break: normal;
+}
+
+.registration-editor textarea {
+    position: relative;
+    color: transparent;
+    caret-color: var(--bs-body-color);
+    background: transparent;
+    resize: vertical;
+}
+
+.registration-editor textarea:focus {
+    color: transparent;
+    background: transparent;
+}
+
+.registration-editor textarea::selection {
+    background: #8db4ff70;
+    color: transparent;
+}
+
+.registration-editor pre.registration-highlight {
+    position: absolute;
+    inset: 0;
+    box-sizing: border-box;
+    border: 1px solid transparent;
+    border-radius: var(--bs-border-radius);
+    margin: 0;
+    padding: .375rem .75rem;
+    overflow: hidden;
+    pointer-events: none;
+}

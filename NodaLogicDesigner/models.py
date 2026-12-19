@@ -28,6 +28,13 @@ class RawNode(db.Model):
         onupdate=lambda: datetime.now(timezone.utc),
     )
 
+class ServerSetting(db.Model):
+    __tablename__ = 'server_setting'
+
+    key = db.Column(db.String(120), primary_key=True)
+    value = db.Column(db.String(120), nullable=False)
+
+
 class ClientExtensionState(db.Model):
     """Per-account metadata for client-created sections/classes/templates.
 
@@ -190,6 +197,9 @@ class User(UserMixin, db.Model):
     can_designer = db.Column(db.Boolean, default=False)  # Configurator/Designer
     can_client = db.Column(db.Boolean, default=False)    # Web Client
     can_api = db.Column(db.Boolean, default=False)       # HTTP API (basic auth)
+    full_data_access = db.Column(db.Boolean, nullable=False, default=False, server_default=text('0'))
+    system_identity_uid = db.Column(db.String(36), default=lambda: str(uuid.uuid4()))
+    system_node_id = db.Column(db.String(180), default='')
 
     # Delegated server-side administration. Configurator/Designer implicitly
     # grants all three permissions, but these flags let a tenant owner delegate
@@ -217,6 +227,27 @@ class UserConfigAccess(db.Model):
     user = db.relationship('User', backref=db.backref('config_access', cascade='all, delete-orphan', lazy=True))
     config = db.relationship('Configuration', backref=db.backref('user_access', cascade='all, delete-orphan', lazy=True))
 
+
+
+class SystemUserIdentityReservation(db.Model):
+    """Reserve system local IDs even after the corresponding account is deleted."""
+    __tablename__ = 'system_user_identity_reservation'
+    id = db.Column(db.Integer, primary_key=True)
+    owner_user_id = db.Column(db.Integer, nullable=False, index=True)
+    local_id = db.Column(db.String(180), nullable=False)
+    identity_uid = db.Column(db.String(36), nullable=False, index=True)
+    __table_args__ = (db.UniqueConstraint('owner_user_id', 'local_id'),)
+
+
+class SystemUserExtensionValue(db.Model):
+    """Application fields owned by a configuration, independent of login payloads."""
+    __tablename__ = 'system_user_extension_value'
+    id = db.Column(db.Integer, primary_key=True)
+    owner_user_id = db.Column(db.Integer, nullable=False)
+    config_id = db.Column(db.Integer, db.ForeignKey('configuration.id'), nullable=False, index=True)
+    identity_uid = db.Column(db.String(36), nullable=False)
+    values_json = db.Column(db.JSON, default=dict, nullable=False)
+    __table_args__ = (db.UniqueConstraint('owner_user_id', 'config_id', 'identity_uid'),)
 
 
 class UserProfile(db.Model):
@@ -273,6 +304,7 @@ class UserProfileClassAccess(db.Model):
     rls_mode = db.Column(db.String(20), default='allow')  # allow: listed rows allowed; deny: listed rows forbidden
     rls_rules_json = db.Column(db.JSON, default=list)
     rls_handler_code = db.Column(db.Text, default='')
+    system_user_edit = db.Column(db.Boolean, nullable=False, default=False, server_default=text('0'))
     updated_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
 
     profile = db.relationship('UserProfile', backref=db.backref('class_access', cascade='all, delete-orphan', lazy=True))
@@ -338,7 +370,11 @@ def ensure_user_profile_tables_runtime():
             # SQLite upgrades for old databases where a table existed before a column was added.
             for table, cols in {
                 'configuration': [('profile_templates', 'JSON'), ('is_system', 'BOOLEAN DEFAULT 0')],
+                'config_class': [('system_user_source', 'BOOLEAN NOT NULL DEFAULT 0')],
                 'user': [
+                    ('full_data_access', 'BOOLEAN NOT NULL DEFAULT 0'),
+                    ('system_identity_uid', "VARCHAR(36) DEFAULT ''"),
+                    ('system_node_id', "VARCHAR(180) DEFAULT ''"),
                     ('android_authorization', 'BOOLEAN DEFAULT 0'),
                     ('offer_pin', 'BOOLEAN DEFAULT 0'),
                     ('android_password_sha256', "VARCHAR(64) DEFAULT ''"),
@@ -352,6 +388,7 @@ def ensure_user_profile_tables_runtime():
                     ('updated_at', 'DATETIME'),
                 ],
                 'user_profile_class_access': [
+                    ('system_user_edit', 'BOOLEAN NOT NULL DEFAULT 0'),
                     ('rls_mode', "VARCHAR(20) DEFAULT 'allow'"),
                     ('rls_handler_code', "TEXT DEFAULT ''"),
                     ('updated_at', 'DATETIME'),
@@ -661,6 +698,7 @@ class ConfigClass(db.Model):
     config_id = db.Column(db.Integer, db.ForeignKey('configuration.id'))
     has_storage = db.Column(db.Boolean, default=False)  
     class_type = db.Column(db.String(50))  
+    system_user_source = db.Column(db.Boolean, nullable=False, default=False, server_default=text('0'))
     # Projection settings. Projection classes are singleton UI processes in the web client.
     projection_type = db.Column(db.String(50), default="")
     projection_kanban_columns = db.Column(db.Text, default="")
@@ -834,6 +872,24 @@ class Contract(db.Model):
     owner = db.relationship('User', backref=db.backref('contracts', cascade='all, delete-orphan', lazy=True))
     pushed_objects = db.relationship('ContractObject', backref='contract', cascade='all, delete-orphan', lazy=True)
     acknowledgements = db.relationship('ContractAck', backref='contract', cascade='all, delete-orphan', lazy=True)
+
+class ContractSubscription(db.Model):
+    __tablename__ = 'contract_subscription'
+
+    id = db.Column(db.Integer, primary_key=True)
+    uid = db.Column(db.String(36), default=lambda: str(uuid.uuid4()), unique=True, nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id', ondelete='CASCADE'), nullable=False, index=True)
+    name = db.Column(db.String(100), nullable=False)
+    download_url = db.Column(db.Text, nullable=False)
+    api_token = db.Column(db.Text, default='')
+    device_id = db.Column(db.String(120), default=lambda: 'server-' + str(uuid.uuid4()), nullable=False)
+    interval_seconds = db.Column(db.Integer, default=600, nullable=False)
+    enabled = db.Column(db.Boolean, default=False, nullable=False)
+    resume_cursor = db.Column(db.Text, default='')
+    last_attempt = db.Column(db.DateTime, nullable=True)
+    last_success = db.Column(db.DateTime, nullable=True)
+    last_error = db.Column(db.Text, default='')
+
 
 class ContractObject(db.Model):
     __tablename__ = 'contract_object'

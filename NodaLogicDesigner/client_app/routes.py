@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import copy
 import itertools
 import os
 import ast
@@ -24,7 +25,9 @@ from pathlib import Path
 from urllib.parse import urlparse, unquote, quote
 
 import requests
-from flask import Blueprint, abort, flash, jsonify, redirect, render_template, request, url_for, after_this_request, send_from_directory, send_file, Response, make_response, g, has_request_context, current_app
+from flask import Blueprint, abort, flash, jsonify, redirect, render_template, request, url_for, after_this_request, send_from_directory, send_file, Response, make_response, g, has_request_context, current_app, session
+import hmac
+import secrets
 from markupsafe import escape
 from html import unescape
 from flask_login import current_user, login_required
@@ -41,6 +44,7 @@ from . import models
 from . import ngenie_core
 from . import ngenie_skill_registry
 from .release_info import SERVER_RELEASE, CLIENT_RELEASE, CONFIG_FORMAT_RELEASE
+from server_settings import client_extensions_enabled, extension_metadata, extension_metadata_changed, number_setting, setting, s3_public_url
 import nodes as _nodes_mod
 import background_jobs as _background_jobs
 import hashlib
@@ -240,7 +244,6 @@ client_bp = Blueprint(
 )
 
 APP_TITLE = "NodaLogic Client"
-DEFAULT_LIMIT_PER_CLASS = 50
 AUTO_REFRESH_SECONDS = 10
 RAW_NODES_SECTION_CODE = "__received_nodes__"
 RAW_NODES_SECTION_NAME = "Received Nodes"
@@ -547,6 +550,8 @@ def _client_extension_state_row(user_id: Optional[int] = None, create: bool = Fa
 
 
 def _client_extension_load_state(user_id: Optional[int] = None, reconcile: bool = True) -> Dict[str, Any]:
+    if not client_extensions_enabled():
+        return _client_extension_empty_state()
     row = _client_extension_state_row(user_id=user_id, create=False)
     state = _client_extension_normalize_state(getattr(row, "state_json", None) if row is not None else None)
     if reconcile:
@@ -601,9 +606,10 @@ def _client_extension_reconcile_from_raw_nodes(state: Dict[str, Any], user_id: O
     except Exception:
         return False
 
+    original_sections = copy.deepcopy(state.get("sections") or [])
+    original_classes = copy.deepcopy(state.get("classes") or [])
     sections_by_id = {str(x.get("id") or x.get("code") or ""): x for x in (state.get("sections") or []) if isinstance(x, dict)}
     classes_by_id = {str(x.get("id") or ""): x for x in (state.get("classes") or []) if isinstance(x, dict)}
-    changed = False
 
     for obj in rows:
         payload = _raw_node_payload(obj)
@@ -620,7 +626,6 @@ def _client_extension_reconcile_from_raw_nodes(state: Dict[str, Any], user_id: O
             row = {"id": section_id, "code": section_id, "name": section_name, "is_extension": True, "allow_client_extensions": True}
             state.setdefault("sections", []).append(row)
             sections_by_id[section_id] = row
-            changed = True
         if class_id and class_id.startswith("ext_class_"):
             layout = data.get("_layout")
             if isinstance(layout, str):
@@ -650,24 +655,19 @@ def _client_extension_reconcile_from_raw_nodes(state: Dict[str, Any], user_id: O
                 }
                 state.setdefault("classes", []).append(existing)
                 classes_by_id[class_id] = existing
-                changed = True
             else:
                 # Rows are sorted oldest -> newest; last document therefore wins,
                 # matching the Android "use latest document as template" rule.
                 if layout and existing.get("layout") != layout:
                     existing["layout"] = layout
-                    changed = True
                 if section_id and existing.get("section") != section_id:
                     existing["section"] = section_id
-                    changed = True
                 if class_name and existing.get("name") != class_name:
                     existing["name"] = class_name
-                    changed = True
                 record_template = str(data.get("_extension_record_template") or class_json.get("record_template") or "").strip()
                 if str(existing.get("record_template") or "") != record_template:
                     existing["record_template"] = record_template
-                    changed = True
-    return changed
+    return (state.get("sections") or []) != original_sections or (state.get("classes") or []) != original_classes
 
 
 def _client_extension_section(state: Dict[str, Any], section_code: str) -> Optional[Dict[str, Any]]:
@@ -817,6 +817,8 @@ def _client_db_section_form_ref(repo: Optional[models.Repo], section_code: str, 
 
 
 def _client_extension_section_allowed(repos: List[models.Repo], state: Dict[str, Any], section_code: str) -> bool:
+    if not client_extensions_enabled():
+        return False
     if _client_extension_section(state, section_code) is not None:
         return True
     meta = _client_extension_config_section_meta(repos, section_code)
@@ -826,12 +828,19 @@ def _client_extension_section_allowed(repos: List[models.Repo], state: Dict[str,
 
 
 def _client_extension_class_allowed(class_cfg: Dict[str, Any]) -> bool:
-    if not isinstance(class_cfg, dict):
+    if not client_extensions_enabled() or not isinstance(class_cfg, dict):
         return False
     return _client_extension_bool(
         class_cfg.get("allow_client_extensions", class_cfg.get("allowClientExtensions")),
         default=True,
     )
+
+
+@client_bp.before_request
+def _client_extension_access_guard():
+    if (str(request.endpoint or '').startswith('client.api_extension_')
+            and current_user.is_authenticated and not client_extensions_enabled()):
+        return jsonify({"ok": False, "error": "Client extensions are disabled on this server"}), 403
 
 
 def _client_extension_template_key(config_uid: str, class_name: str) -> str:
@@ -1038,6 +1047,8 @@ def _client_extension_merge_layout(base_layout: Any, node_data: Dict[str, Any]) 
 
 
 def _client_extension_raw_rows(user_id: Optional[int] = None) -> List[Any]:
+    if not client_extensions_enabled():
+        return []
     RawNode = _server_model("RawNode")
     uid = int(user_id or _ngenie_effective_user_id() or 0)
     if RawNode is None or not uid:
@@ -1859,6 +1870,7 @@ def _build_raw_node_items(q: str = "") -> Tuple[List[Dict[str, Any]], Dict[str, 
             "raw_node_id": raw_id,
             "data": data,
             "class_obj": cls or {},
+            "workspace_tab_title": _node_workspace_tab_title(cls or {}, class_name or "raw-node", node_id, data),
             "is_raw_node": True,
             "is_custom_process": True,
             "display_image_html": display_image_html,
@@ -1881,6 +1893,7 @@ def _client_extension_items_for_section(
     repos: List[models.Repo],
     q: str = "",
     tag_filter: str = "",
+    raw_rows=None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Dict[str, str]]]:
     """Return custom extension documents/classes for one section."""
     section_code = str(section_code or "")
@@ -1917,7 +1930,7 @@ def _client_extension_items_for_section(
     render_repo = repos[0] if repos else None
     assets_dir = _userfiles_dir_for_repo(render_repo) if render_repo is not None else None
 
-    for obj in _client_extension_raw_rows():
+    for obj in (_client_extension_raw_rows() if raw_rows is None else raw_rows):
         payload = _raw_node_payload(obj)
         data = _client_extension_payload_data(payload)
         if not _client_extension_bool(data.get(_CLIENT_EXT_MANAGED), default=False):
@@ -1981,7 +1994,7 @@ def _client_extension_items_for_section(
         display_html = ""
         try:
             ctx = _nl_context(render_repo, class_name=class_id or "raw-node", node_id=node_id) if render_repo is not None else None
-            display_html = str(render_nodalayout_html(layout, data, assets_base_dir=assets_dir, context=ctx) or "")
+            display_html = _cover_with_tags(str(render_nodalayout_html(layout, data, assets_base_dir=assets_dir, context=ctx) or ""), data)
         except Exception:
             display_html = ""
         if not display_html:
@@ -1996,6 +2009,7 @@ def _client_extension_items_for_section(
             "raw_node_id": raw_id,
             "data": data,
             "class_obj": embedded or {},
+            "workspace_tab_title": _node_workspace_tab_title(embedded or {}, display_class, node_id, data),
             "class_key": f"extension:{class_id or '__raw__'}",
             "is_raw_node": True,
             "is_extension": True,
@@ -2021,6 +2035,15 @@ def _client_extension_items_for_section(
 
 _CLASS_VIEW_RE = re.compile(r"\{([^{}]+)\}", re.UNICODE)
 
+
+def _render_record_view_template(template: str, data: Dict[str, Any]) -> str:
+    def replace(match: re.Match) -> str:
+        value = data.get(match.group(1))
+        return "" if value is None else str(value)
+
+    return _CLASS_VIEW_RE.sub(replace, template).strip()
+
+
 def _render_class_record_view(parsed: Optional[Dict[str, Any]], class_name: str, node_id: str, data: Optional[Dict[str, Any]]) -> str:
     """Render class-level record view template using node data."""
     data = data if isinstance(data, dict) else {}
@@ -2036,16 +2059,21 @@ def _render_class_record_view(parsed: Optional[Dict[str, Any]], class_name: str,
 
     tpl = str(cls_cfg.get("record_view") or "").strip()
     if tpl:
-        def repl(m: re.Match) -> str:
-            key = m.group(1)
-            val = data.get(key)
-            return "" if val is None else str(val)
-
-        rendered = _CLASS_VIEW_RE.sub(repl, tpl).strip()
+        rendered = _render_record_view_template(tpl, data)
         if rendered:
             return rendered
 
     return str(node_id or "")
+
+
+def _node_workspace_tab_title(cls: Dict[str, Any], class_name: str, node_id: str, data: Optional[Dict[str, Any]]) -> str:
+    if _class_type_value(cls) == "data_node":
+        template = str(cls.get("record_view") or "")
+        title = _render_record_view_template(template, data if isinstance(data, dict) else {})
+        if title:
+            return title
+    return str(cls.get("display_name") or "").strip() or class_name or node_id
+
 
 # In-memory parsed configuration cache. Local configurations are cached per
 # configuration revision *and* ACL signature. The scheduler and simultaneous
@@ -2313,7 +2341,15 @@ def _client_remote_system_user_headers() -> Dict[str, str]:
     return headers
 
 
-def _client_system_user_view(uid: str) -> str:
+def _client_system_user_view(uid: str, config_uid: str = "") -> str:
+    if config_uid:
+        from system_user_directory import source_for, get_node
+        source = source_for(config_uid, '_User')
+        if source:
+            row = get_node(source, uid, current_user, select_only=True)
+            if row:
+                return row['_data']['_view']
+            return ""
     root = _client_root_app_module()
     resolver = getattr(root, "resolve_system_user_view_global", None)
     if not callable(resolver):
@@ -2370,7 +2406,7 @@ def _client_system_user_picker_items(q: str = "", limit: int = 80) -> List[Dict[
                 "_class": "_User",
                 "_view": login or name,
                 "cover_html": "",
-                "data": data,
+                "data": {"_id": uid, "_class": "_User", "_view": name, "name": name, "login": login},
                 "repo_id": None,
                 "repo_uid": str(system_cfg.uid or ""),
             })
@@ -2515,6 +2551,8 @@ def _client_acl_signature(user=None) -> str:
     # when computing the live-config cache key for the owner fast path.
     if getattr(user, "parent_user_id", None) in (None, 0, ""):
         return f"owner:{uid}"
+    if bool(getattr(user, "full_data_access", False)):
+        return f"full-data:{uid}"
     UserProfileRole = _client_root_model("UserProfileRole")
     UserProfileClassAccess = _client_root_model("UserProfileClassAccess")
     if not (UserProfileRole and UserProfileClassAccess):
@@ -2594,6 +2632,9 @@ def _client_user_can_access_class(config_uid: str, class_name: str, user=None) -
         if not _client_user_can_access_config(uid, user=user):
             cache[key] = False
             return False
+        if bool(getattr(user, "full_data_access", False)):
+            cache[key] = True
+            return True
 
         all_profile_rows = _client_assigned_profile_rows(user, None, None)
         if not all_profile_rows:
@@ -2702,7 +2743,7 @@ def _client_eval_rls_handler(row, config_uid: str, class_name: str, node_id: str
     return None
 
 
-def _client_user_can_access_node(config_uid: str, class_name: str, node_id: str, data: Optional[Dict[str, Any]] = None, user=None) -> bool:
+def _client_user_can_access_node(config_uid: str, class_name: str, node_id: str, data: Optional[Dict[str, Any]] = None, user=None, *, cached=True) -> bool:
     user = user or current_user
     if not _client_user_can_access_class(config_uid, class_name, user=user):
         return False
@@ -2710,7 +2751,7 @@ def _client_user_can_access_node(config_uid: str, class_name: str, node_id: str,
     class_name = str(class_name or '')
     node_id = str(node_id or '')
     cfg = _client_cfg_by_uid(uid)
-    if not cfg or _client_user_is_config_scope_owner(user, cfg):
+    if not cfg or _client_user_is_config_scope_owner(user, cfg) or (not bool(getattr(cfg, "is_system", False)) and bool(getattr(user, "full_data_access", False))):
         return True
     cache = _client_acl_cache()
     user_id = getattr(user, 'id', None)
@@ -2722,7 +2763,7 @@ def _client_user_can_access_node(config_uid: str, class_name: str, node_id: str,
     if not rls_rows:
         return True
     decision_key = ('node_access', user_id, uid, class_name, node_id)
-    if decision_key in cache:
+    if cached and decision_key in cache:
         return bool(cache[decision_key])
     node_data = data or {}
     any_allowed = False
@@ -2736,11 +2777,13 @@ def _client_user_can_access_node(config_uid: str, class_name: str, node_id: str,
         mode = str(getattr(row, "rls_mode", "") or "allow").lower()
         allowed = (not listed) if mode in ("deny", "forbid", "exclude") else bool(listed)
         if mode in ("deny", "forbid", "exclude") and not allowed:
-            cache[decision_key] = False
+            if cached:
+                cache[decision_key] = False
             return False
         if allowed:
             any_allowed = True
-    cache[decision_key] = any_allowed
+    if cached:
+        cache[decision_key] = any_allowed
     return any_allowed
 
 
@@ -2749,7 +2792,7 @@ def _client_filter_nodes_for_acl(config_uid: str, class_name: str, items: List[D
     if not _client_user_can_access_class(config_uid, class_name, user=user):
         return []
     cfg = _client_cfg_by_uid(str(config_uid or ''))
-    if cfg and _client_user_is_config_scope_owner(user, cfg):
+    if cfg and (_client_user_is_config_scope_owner(user, cfg) or (not bool(getattr(cfg, "is_system", False)) and bool(getattr(user, "full_data_access", False)))):
         return list(items or [])
     rows = [r for r in _client_assigned_profile_rows(user, getattr(cfg, 'id', None), class_name) if bool(getattr(r, 'visible', False))] if cfg else []
     if not any(bool(getattr(r, 'rls_enabled', False)) for r in rows):
@@ -3098,6 +3141,12 @@ def _node_storage_data_direct(
     raw_id = str(node_id or "").strip()
     if not cfg_uid or not cls_name or not raw_id:
         return None
+    if cls_name == '_User':
+        from system_user_directory import source_for, get_node
+        source = source_for(cfg_uid, cls_name)
+        if source:
+            row = get_node(source, raw_id, current_user)
+            return row['_data'] if row else None
 
     try:
         _, _, internal_id = _nodes_mod.parse_uid_any(raw_id)
@@ -3166,6 +3215,12 @@ def _node_storage_data_batch_direct(
     result: Dict[str, Optional[Dict[str, Any]]] = {uid: None for uid in requested}
     if not cfg_uid or not cls_name or not requested:
         return result
+    if cls_name == '_User':
+        from system_user_directory import source_for, list_nodes
+        source = source_for(cfg_uid, cls_name)
+        if source:
+            by_id = {row['_id']: row['_data'] for row in list_nodes(source, current_user)}
+            return {uid: by_id.get(uid.split('$')[-1]) for uid in requested}
 
     db_path = os.path.join("node_storage", f"{cls_name}_{cfg_uid}.sqlite")
     if not os.path.exists(db_path):
@@ -3356,7 +3411,7 @@ def _fill_virtual_node_views_batch(
         # Exact platform exception for virtual-table NodeLink/NodeInput values.
         if cls_name == "_User":
             for uid, _, parent, view_key in entries:
-                view = _client_system_user_view(uid)
+                view = _client_system_user_view(uid, repo.config_uid)
                 if view:
                     parent[view_key] = view
             continue
@@ -3554,7 +3609,7 @@ def _fill_nodeinput_views(repo, parsed, layout, node_data, shared_cache: Optiona
                 # only this exact class with the platform resolver.
                 if cls_name == "_User":
                     if ck not in node_cache:
-                        node_cache[ck] = _client_system_user_view(raw_ref) or None
+                        node_cache[ck] = _client_system_user_view(raw_ref, repo.config_uid) or None
                     if node_cache.get(ck) is not None:
                         node_data[view_key] = node_cache[ck]
                     continue
@@ -3669,7 +3724,7 @@ def _nl_context(repo: models.Repo, *, class_name: str, node_id: str, shared_cach
             # Exact platform exception: a NodeLink/NodeInput to _System/_User
             # is resolved by the system-user registry, not by a business repo.
             if cls_name == "_User":
-                user_view = _client_system_user_view(uid)
+                user_view = _client_system_user_view(uid, repo.config_uid)
                 if user_view:
                     node_view_cache[cache_key] = user_view
                     return user_view
@@ -3704,6 +3759,14 @@ def _nl_context(repo: models.Repo, *, class_name: str, node_id: str, shared_cach
         except Exception:
             return ("", "")
 
+    def get_system_user_link(uid):
+        from system_user_directory import source_for, get_node
+        if '$_User$' not in str(uid):
+            return ""
+        source = source_for(repo.config_uid, '_User')
+        row = get_node(source, uid, current_user) if source else None
+        return (url_for("client.node_form", config_uid=repo.config_uid, class_name="_User", node_id=row['_id'])
+                if row else "")
 
     return {
         "target": {
@@ -3717,6 +3780,7 @@ def _nl_context(repo: models.Repo, *, class_name: str, node_id: str, shared_cach
         "codeframe_read_url": url_for("client.api_codeframe_read"),
         "codeframe_save_url": url_for("client.api_codeframe_save"),
         "node_url": lambda c, i: url_for("client.node_form_redirect", repo_id=repo.id, class_name=c, node_id=i),
+        "get_system_user_link": get_system_user_link,
         # For Table(nodes_source=True, table=True): allow renderer to fetch per-node data
         # to fill individual cells according to table_header.
         "node_data": lambda c, i: _fetch_node_data_for_repo(repo, c, i),
@@ -3785,6 +3849,28 @@ def class_section_code(cls: Dict[str, Any]) -> str:
     return str(cls.get("section_code") or cls.get("section") or "")
 
 
+def _config_display_name(cfg: Dict[str, Any]) -> str:
+    return str(cfg.get("display_name") or cfg.get("name") or "").strip()
+
+
+def _sync_repo_config_metadata(repo: models.Repo, cfg: Dict[str, Any]) -> bool:
+    """Keep the stored repository label and release in step with its snapshot."""
+    metadata = {
+        "vendor": str(cfg.get("vendor") or cfg.get("provider") or repo.vendor or ""),
+        "version": str(cfg.get("version") or repo.version or ""),
+    }
+    display_name = _config_display_name(cfg)
+    if display_name:
+        metadata.update(name=display_name, display_name=display_name)
+
+    changed = False
+    for field, value in metadata.items():
+        if getattr(repo, field) != value:
+            setattr(repo, field, value)
+            changed = True
+    return changed
+
+
 def build_parsed_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     sections = normalize_sections(cfg)
     classes = cfg.get("classes") or []
@@ -3847,6 +3933,8 @@ def get_parsed_config(repo: models.Repo, db, user=None) -> Optional[Dict[str, An
 
     if is_local:
         config_uid = str(getattr(repo, "config_uid", "") or "")
+        if actor is not None and not _client_user_can_access_config(config_uid, user=actor):
+            return None
         acl_signature = _client_acl_signature(actor) if actor is not None else "anonymous"
         cfg_obj = _client_cfg_by_uid(config_uid)
         cfg_modified = getattr(cfg_obj, "last_modified", None) if cfg_obj is not None else None
@@ -4055,6 +4143,7 @@ def fetch_config_from_local_db(config_uid: str, user=None) -> Dict[str, Any]:
             # though the checkbox is saved on ConfigClass.
             "hide_mobile_client": bool(getattr(c, "hide_mobile_client", False)),
             "hide_web_client": bool(getattr(c, "hide_web_client", False)),
+                "allow_client_extensions": getattr(c, "allow_client_extensions", True) is not False,
             "dashboard_enabled": bool(getattr(c, "dashboard_enabled", False)),
             "dashboard_width": str(getattr(c, "dashboard_width", "") or "100"),
             "dashboard_top": bool(getattr(c, "dashboard_top", False)),
@@ -4069,6 +4158,7 @@ def fetch_config_from_local_db(config_uid: str, user=None) -> Dict[str, Any]:
             "migration_default_room_alias": getattr(c, "migration_default_room_alias", "") or "",
             "indexes": getattr(c, "indexes_json", None) or [],
             "class_type": c.class_type,
+            "system_user_source": bool(getattr(c, "system_user_source", False)),
             "projection_type": getattr(c, "projection_type", "") or "",
             "projection_kanban_columns": getattr(c, "projection_kanban_columns", "") or "",
             "print_template_type": getattr(c, "print_template_type", "") or "html_jinja",
@@ -4113,6 +4203,7 @@ def fetch_config_from_local_db(config_uid: str, user=None) -> Dict[str, Any]:
             "parent_code": s.parent_code or "",
             "hide_mobile_client": bool(getattr(s, "hide_mobile_client", False)),
             "hide_web_client": bool(getattr(s, "hide_web_client", False)),
+            "allow_client_extensions": getattr(s, "allow_client_extensions", True) is not False,
             "mobile_form_node": getattr(s, "mobile_form_node", "") or "",
             "web_form_node": getattr(s, "web_form_node", "") or "",
             "web_list_view": getattr(s, "web_list_view", "grid") or "grid",
@@ -4240,6 +4331,8 @@ def _load_server_handlers_ns(config_uid: str, parsed_config: Optional[Dict[str, 
         pass
     compiled = compile(code, fp, "exec")
     exec(compiled, g, g)
+    from system_user_directory import projection_classes
+    g = projection_classes(g, _client_cfg_by_uid(config_uid))
 
     try:
         for k, v in list(g.items()):
@@ -4276,6 +4369,10 @@ def _load_server_node_class(config_uid: str, class_name: str):
     class_name = str(class_name or "").strip()
     if not config_uid or not class_name:
         raise ValueError("config_uid/class_name is empty")
+    if class_name == '_User':
+        from system_user_directory import source_for, projection_node_class
+        if source_for(config_uid, class_name):
+            return projection_node_class(config_uid)
 
     fp = _handlers_file_path(config_uid)
     code = None
@@ -4388,11 +4485,11 @@ def _section_menu_tree(sections):
     return roots
 
 
-def build_global_sections(repos: List[models.Repo], db) -> List[Dict[str, Any]]:
+def build_global_sections(repos: List[models.Repo], db, extension_state=None, extension_rows=None) -> List[Dict[str, Any]]:
     seen: Dict[str, Dict[str, Any]] = {}
     parsed_by_repo: Dict[int, Dict[str, Any]] = {}
 
-    state = _client_extension_load_state()
+    state = _client_extension_load_state() if extension_state is None else extension_state
 
     for r in repos:
         parsed = get_parsed_config(r, db)
@@ -4423,7 +4520,7 @@ def build_global_sections(repos: List[models.Repo], db) -> List[Dict[str, Any]]:
                     "code": code,
                     "name": sec["name"],
                     "is_extension": False,
-                    "allow_client_extensions": _client_extension_bool(sec.get("allow_client_extensions"), default=True),
+                    "allow_client_extensions": client_extensions_enabled() and _client_extension_bool(sec.get("allow_client_extensions"), default=True),
                     "mobile_form_node": str(sec.get("mobile_form_node") or ""),
                     "web_form_node": str(sec.get("web_form_node") or ""),
                     "menu_group": str(sec.get("menu_group") or "").strip(),
@@ -4432,7 +4529,7 @@ def build_global_sections(repos: List[models.Repo], db) -> List[Dict[str, Any]]:
                 }
             config_entry = {
                 "uid": str(r.config_uid or ""),
-                "name": str(r.name or r.config_uid or ""),
+                "name": _config_display_name(cfg) or str(r.name or r.config_uid or ""),
                 "version": str(cfg.get("version") or r.version or "").strip(),
                 "section_name": sec["name"],
                 "parent_code": sec["parent_code"],
@@ -4465,7 +4562,7 @@ def build_global_sections(repos: List[models.Repo], db) -> List[Dict[str, Any]]:
         parsed = parsed_by_repo.get(int(r.id)) or {}
         for sec in normalize_sections(parsed.get("cfg") or {}):
             configured_names[str(sec.get("code") or "")] = sec
-    for obj in _client_extension_raw_rows():
+    for obj in (_client_extension_raw_rows() if extension_rows is None else extension_rows):
         data = _client_extension_payload_data(_raw_node_payload(obj))
         if not _client_extension_bool(data.get(_CLIENT_EXT_MANAGED), default=False):
             continue
@@ -4663,6 +4760,11 @@ def _text_like_index_ids_for_class(config_uid: str, class_name: str, q: str, lim
 
 def _nodes_storage_page(config_uid: str, class_name: str, *, offset: int, limit: int, q: str = "", index_name: str = "", index_value: str = "", index_filters: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
     """Read nodes directly from the same storage as /api/.../page (no HTTP call)."""
+    if class_name == '_User':
+        from system_user_directory import source_for, list_nodes
+        source = source_for(config_uid, class_name)
+        if source:
+            return list_nodes(source, q=q, index_name=index_name, index_value=index_value)[offset:offset+limit]
     storage_key = f"{class_name}_{config_uid}"
     db_path = os.path.join("node_storage", f"{storage_key}.sqlite")
     if not os.path.exists(db_path):
@@ -7121,9 +7223,7 @@ def _ngenie_resolve_candidate_limit() -> int:
     Keep this technical limit generic. Subject-specific matching rules, such as
     how to interpret product dimensions, belong to class ngenie_prompt.
     """
-    raw = getattr(main, "NGENIE_RESOLVE_CANDIDATE_LIMIT", None)
-    if raw is None:
-        raw = os.environ.get("NGENIE_RESOLVE_CANDIDATE_LIMIT", "10")
+    raw = number_setting("NGENIE_RESOLVE_CANDIDATE_LIMIT")
     try:
         val = int(raw)
     except Exception:
@@ -10989,8 +11089,8 @@ def _ngenie_local_image_data_url(file_path: Any) -> str:
 
 def _ngenie_vision_credentials() -> Tuple[str, str, str]:
     key = str(getattr(main, "NGENIE_VISION_API_KEY", "") or os.environ.get("NGENIE_VISION_API_KEY", "")).strip()
-    url = str(getattr(main, "NGENIE_VISION_API_URL", "") or os.environ.get("NGENIE_VISION_API_URL", "")).strip()
-    model = str(getattr(main, "NGENIE_VISION_MODEL", "") or os.environ.get("NGENIE_VISION_MODEL", "")).strip()
+    url = str(getattr(main, "NGENIE_VISION_API_URL", "") or setting("NGENIE_VISION_API_URL", "")).strip()
+    model = str(getattr(main, "NGENIE_VISION_MODEL", "") or setting("NGENIE_VISION_MODEL", "")).strip()
 
     # Reuse the existing nGenie Code provider configuration when a dedicated
     # runtime vision configuration is not present.  The file may optionally
@@ -11313,6 +11413,7 @@ def _inject_globals():
         "scanner_ws_url": scanner_ws_url,
         "scanner_ws_enabled": scanner_ws_enabled,
         "ngenie_enabled": _client_ngenie_enabled(),
+        "client_extensions_enabled": client_extensions_enabled(),
         "one_window_mode": str(_get_setting("one_window_mode", "1")).lower() not in ("0", "false", "no", "off"),
         "platform_releases": {
             "server": SERVER_RELEASE,
@@ -12592,7 +12693,7 @@ def api_node_views_batch():
         if not eff_cfg or not cls_name or not internal_id:
             continue
         if cls_name == "_User":
-            user_view = _client_system_user_view(uid)
+            user_view = _client_system_user_view(uid, repo.config_uid)
             if user_view:
                 views[uid] = user_view
             continue
@@ -12706,6 +12807,12 @@ def api_node_save():
     if _client_repo_is_local(repo) and node_id and not _client_user_can_access_node(cfg_uid, class_name, node_id, data):
         return jsonify({"ok": False, "error": "Forbidden"}), 403
     data = _strip_projection_runtime_fields_for_save(cls_cfg, data)
+    if not _client_extension_class_allowed(cls_cfg):
+        previous = _fetch_node_data_for_repo(repo, class_name, node_id) or {}
+        if extension_metadata_changed(data, previous):
+            return jsonify({"ok": False, "error": "Client extensions are disabled for this class"}), 403
+        # A normal full-form save must preserve previously stored extensions.
+        data.update(extension_metadata(previous))
     is_custom_process = _is_singleton_class_type(cls_cfg)
     _ctx_tokens = _nodes_mod.set_runtime_context(cfg_uid, parsed_ctx, system_user=_client_runtime_system_user_payload())
 
@@ -12814,6 +12921,128 @@ def api_node_save():
 
 
 # ---------- Reactive NodaLayout API ----------
+
+def _extension_reactive_owned(raw_id: str):
+    RawNode = _server_model("RawNode")
+    uid = int(_ngenie_effective_user_id() or 0)
+    obj = RawNode.query.filter_by(node_id=raw_id, owner_user_id=uid).first() if RawNode is not None and raw_id and uid else None
+    data = _client_extension_payload_data(_raw_node_payload(obj)) if obj is not None else {}
+    if obj is None or not _client_extension_bool(data.get(_CLIENT_EXT_MANAGED), default=False):
+        raise PermissionError("Forbidden")
+    return obj, data, uid
+
+
+def _extension_reactive_documents(uid: int):
+    RawNode = _server_model("RawNode")
+    documents, rows = {}, {}
+    for obj in RawNode.query.filter_by(owner_user_id=uid).all():
+        payload = _raw_node_payload(obj)
+        source = _client_extension_payload_data(payload)
+        if not _client_extension_bool(source.get(_CLIENT_EXT_MANAGED), default=False):
+            continue
+        data = json.loads(json.dumps(source, ensure_ascii=False))
+        key = (str(data.get(_CLIENT_EXT_CLASS) or '_raw'), str(data.get('_id') or obj.node_id))
+        if key in documents:
+            raise ValueError('Duplicate extension node identity')
+        documents[key] = data
+        rows[key] = obj
+    return documents, rows
+
+
+def _extension_reactive_commit(documents, rows, changed_keys):
+    for key in changed_keys:
+        obj = rows[key]
+        payload = dict(_raw_node_payload(obj))
+        payload['_data'] = documents[key]
+        obj.payload_json = payload
+        obj.updated_at = datetime.now(timezone.utc)
+    models.db.session.commit()
+
+
+@client_bp.route('/api/extensions/reactive', methods=['POST'])
+@login_required
+def api_extension_reactive():
+    from .extension_reactive import ASYNC, FORMULAS, calculate
+    import reactive
+    j = request.get_json(silent=True) or {}
+    action = str(j.get('action') or '')
+    try:
+        obj, current, uid = _extension_reactive_owned(str(j.get('raw_node_id') or '').strip())
+        own_key = (str(current.get(_CLIENT_EXT_CLASS) or '_raw'), str(current.get('_id') or obj.node_id))
+        if action in ('classes', 'nodes', 'fields'):
+            docs, _ = _extension_reactive_documents(uid)
+            if action == 'classes':
+                names = {}
+                for (cls, _), data in docs.items():
+                    names[cls] = str(data.get(_CLIENT_EXT_CLASS_NAME) or cls)
+                return jsonify({'ok': True, 'items': [{'name': k, 'caption': v, 'singleton': False} for k, v in sorted(names.items())]})
+            cls = str(j.get('class_name') or own_key[0])
+            if action == 'nodes':
+                return jsonify({'ok': True, 'items': [{'_id': nid, '_view': str(data.get('_view') or nid)} for (c, nid), data in docs.items() if c == cls]})
+            nid = str(j.get('node_id') or own_key[1])
+            data = docs.get((cls, nid))
+            if data is None:
+                return jsonify({'ok': False, 'error': 'node not found'}), 404
+            meta = _reactive_layout_field_meta({'classes': {'extension': {'init_screen_layout': _client_extension_merge_layout(data.get('_layout'), data)}}}, 'extension')
+            names = set(meta) | {str(k) for k in data if str(k) and not str(k).startswith('_')}
+            return jsonify({'ok': True, 'items': [{'name': name, 'caption': meta.get(name, name), 'value': _reactive_json_value(data.get(name))} for name in sorted(names, key=str.lower)]})
+        formulas = current.get(FORMULAS) if isinstance(current.get(FORMULAS), dict) else {}
+        flags = current.get(ASYNC) if isinstance(current.get(ASYNC), dict) else {}
+        field = str(j.get('field') or '').strip()
+        if action == 'states':
+            return jsonify({'ok': True, 'items': {str(f): {'state': {'exists': bool(formulas.get(str(f))), 'status': 'ok'}, 'value': current.get(str(f))} for f in (j.get('fields') or [])[:100]}})
+        if not field:
+            return jsonify({'ok': False, 'error': 'field required'}), 400
+        if action == 'formula':
+            docs, rows = _extension_reactive_documents(uid)
+            data = docs[own_key]
+            definitions = dict(data.get(FORMULAS) or {})
+            async_flags = dict(data.get(ASYNC) or {})
+            definitions[field] = str(j.get('formula') or '')
+            async_flags[field] = bool(j.get('async'))
+            data[FORMULAS] = definitions
+            data[ASYNC] = async_flags
+            changed = calculate(docs, {own_key})
+            _extension_reactive_commit(docs, rows, {own_key} | {(c, n) for c, n, _ in changed})
+            current, formulas, flags = data, definitions, async_flags
+        elif action != 'state':
+            return jsonify({'ok': False, 'error': 'bad action'}), 400
+        formula = str(formulas.get(field) or '')
+        deps = []
+        if formula.strip():
+            ref = reactive.CellRef('__client_extensions__', own_key[0], own_key[1], field)
+            deps = [dep.key for dep in reactive.compile_formula(formula, ref)['dependencies']]
+        return jsonify({'ok': True, 'formula': formula, 'dependencies': deps,
+                        'state': {'exists': bool(formula.strip()), 'status': 'ok', 'async': bool(flags.get(field))},
+                        'value': _reactive_json_value(current.get(field)), 'formulas': formulas, 'async_flags': flags})
+    except PermissionError:
+        return jsonify({'ok': False, 'error': 'Forbidden'}), 403
+    except Exception as e:
+        models.db.session.rollback()
+        return jsonify({'ok': False, 'error': str(e)}), 400
+
+@client_bp.route("/api/extensions/reactive/fields", methods=["POST"])
+@login_required
+def api_extension_reactive_fields():
+    """List fields of an owned extension document for the local @ picker."""
+    j = request.get_json(silent=True) or {}
+    raw_id = str(j.get("raw_node_id") or "").strip()
+    RawNode = _server_model("RawNode")
+    obj = RawNode.query.filter_by(node_id=raw_id).first() if RawNode is not None and raw_id else None
+    if obj is None or int(getattr(obj, "owner_user_id", 0) or 0) != int(_ngenie_effective_user_id() or 0):
+        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    data = _client_extension_payload_data(_raw_node_payload(obj))
+    if not _client_extension_bool(data.get(_CLIENT_EXT_MANAGED), default=False):
+        return jsonify({"ok": False, "error": "not an extension node"}), 400
+    meta = _reactive_layout_field_meta({"classes": {"extension": {
+        "init_screen_layout": _client_extension_merge_layout(data.get("_layout"), data),
+    }}}, "extension")
+    names = set(meta)
+    names.update(str(k) for k in data if str(k) and not str(k).startswith("_"))
+    return jsonify({"ok": True, "items": [
+        {"name": name, "caption": meta.get(name, name), "value": _reactive_json_value(data.get(name))}
+        for name in sorted(names, key=str.lower)
+    ]})
 
 def _reactive_layout_field_meta(parsed: Dict[str, Any], class_name: str) -> Dict[str, str]:
     """Collect configured field ids/captions from a class NodaLayout recursively."""
@@ -13955,12 +14184,18 @@ def api_node_register():
 @client_bp.route("/section/<path:section_code>")
 @login_required
 def section_view(section_code: str):
-    repos = models.Repo.query.filter_by(user_id=_ngenie_effective_user_id()).all()
-    if not repos:
-        return redirect(url_for("client.sections_home"))
-
     code = "" if section_code == "__empty__" else section_code
     section_config_uid = str(request.args.get("config_uid") or "").strip()
+    workspace_embedded = request.args.get("workspace") == "1"
+    repo_filters = {"user_id": _ngenie_effective_user_id()}
+    if workspace_embedded and section_config_uid:
+        repo_filters["config_uid"] = section_config_uid
+    repos = models.Repo.query.filter_by(**repo_filters).all()
+    if not repos:
+        if workspace_embedded and section_config_uid:
+            abort(404)
+        return redirect(url_for("client.sections_home"))
+
     if section_config_uid:
         scoped_repo = next((r for r in repos if str(r.config_uid or "") == section_config_uid), None)
         if scoped_repo is None:
@@ -13970,7 +14205,9 @@ def section_view(section_code: str):
         scoped_codes.update(class_section_code(c) for c in ((parsed_scoped.get("cfg") or {}).get("classes") or []))
         if code not in scoped_codes and code not in (DASHBOARD_SECTION_CODE, RAW_NODES_SECTION_CODE):
             abort(404)
-    sections = _with_received_nodes_section(build_global_sections(repos, models.db), repos)
+    extension_state = _client_extension_load_state()
+    extension_rows = _client_extension_raw_rows()
+    sections = _with_received_nodes_section(build_global_sections(repos, models.db, extension_state, extension_rows), repos)
     valid_codes = {str(s.get("code") or "") for s in sections}
     if sections and code not in valid_codes:
         first = _default_section_code(sections)
@@ -13981,6 +14218,16 @@ def section_view(section_code: str):
     selected = next((s for s in sections if s["code"] == code), {})
     selected_config = next((c for c in selected.get("configurations", []) if c["uid"] == section_config_uid), {})
     sec_name = selected_config.get("section_name") or selected.get("name", code)
+
+    if workspace_embedded:
+        hidden = request.args.get('hidden_classes', '[]')
+        args = {"section_code": code, "config_uid": section_config_uid, "view": "auto",
+                "omit_grid_table_values": "1", "paging": "1", "hidden_classes": hidden}
+        initial = make_response(_section_data_response(args, prepared=(repos, sections, extension_state, extension_rows)))
+        return render_template("client/section.html", title=str(sec_name), section_code=code,
+                               section_config_uid=section_config_uid, section_name=sec_name,
+                               auto_refresh=AUTO_REFRESH_SECONDS, workspace_embedded=True,
+                               section_initial_data=initial.get_json(), section_initial_hidden=hidden)
 
     menu_groups: Dict[str, List[Dict[str, Any]]] = {}
     config_sections: Dict[str, Dict[str, Any]] = {}
@@ -14310,13 +14557,7 @@ def repos_refresh_all():
 
             r.config_json = json.dumps(cfg, ensure_ascii=False)
             r.config_cached_at = datetime.now(timezone.utc)
-            # Keep repository labels synchronized with the configuration itself.
-            display_name = str(cfg.get("display_name") or cfg.get("name") or "").strip()
-            if display_name:
-                r.name = display_name
-                r.display_name = display_name
-            r.vendor = str(cfg.get("vendor") or cfg.get("provider") or r.vendor or "")
-            r.version = str(cfg.get("version") or r.version or "")
+            _sync_repo_config_metadata(r, cfg)
 
             models.db.session.commit()
             _invalidate_repo_config_mem(r.id)
@@ -14358,7 +14599,7 @@ def _section_table_field_value(repo, parsed, data, field, shared_cache):
             return views[key] if views[key] is not None else value
         views[key] = None  # cache misses as well as successful lookups
         if cls_name == "_User":
-            caption = _client_system_user_view(raw)
+            caption = _client_system_user_view(raw, repo.config_uid)
             if caption:
                 views[key] = caption
                 return caption
@@ -14534,8 +14775,29 @@ def _section_filter_candidates(candidates, cls, config_uid, filters, parsed):
                         yield row
 
 
-def _section_ranked_candidates(repo, class_name, boundary, tag_filter, accepted_count, page_size, query, parsed):
+def _section_tag_matches(tag_filter, data, node_id, conflict_ids):
+    if not tag_filter:
+        return True
+    if tag_filter == EXCHANGE_CONFLICT_TAG:
+        return _client_exchange_node_id(node_id) in (conflict_ids or ())
+    return any(tag_filter == tag['id'] for tag in _normalize_node_tags(data))
+
+
+def _section_ranked_candidates(repo, class_name, boundary, tag_filter, accepted_count, page_size, query, parsed, conflict_ids=None):
     """Stream one class in its search-index order, retaining the rank as a key."""
+    if class_name == '_User':
+        from system_user_directory import source_for, list_nodes
+        directory = source_for(repo.config_uid, class_name)
+        if directory:
+            for rank, record in enumerate(list_nodes(directory, q=query)):
+                key = (rank, str(repo.config_uid), str(repo.id), class_name)
+                if boundary and key <= tuple(boundary[:4]):
+                    continue
+                if _section_tag_matches(tag_filter, record['_data'], record['_id'], conflict_ids):
+                    yield dict(record, _section_rank=rank, _section_storage_id=record['_id'])
+                    if accepted_count() >= page_size:
+                        break
+            return
     source = os.path.join("node_storage", f"{class_name}_{repo.config_uid}.sqlite")
     if not os.path.isfile(source):
         return
@@ -14572,7 +14834,7 @@ def _section_ranked_candidates(repo, class_name, boundary, tag_filter, accepted_
             node_id = record.get("_id") or data.get("_id") or ""
             if not _client_user_can_access_node(repo.config_uid, class_name, node_id, data):
                 continue
-            if tag_filter and tag_filter not in [str(tag.get("id") or "") for tag in _normalize_node_tags(data)]:
+            if not _section_tag_matches(tag_filter, data, node_id, conflict_ids):
                 continue
             row = dict(record)
             row["_section_storage_id"] = storage_id
@@ -14603,8 +14865,22 @@ def _section_creation_cursor_for_source(boundary, repo_uid, repo_id, class_name,
                        None, None, True, stamp, key], separators=(",", ":"))
 
 
-def _section_creation_candidates(repo, class_name, boundary, tag_filter, accepted_count, page_size, date_filter=None, hash_filter=None, query="", scan_batch_size=0):
+def _section_creation_candidates(repo, class_name, boundary, tag_filter, accepted_count, page_size, date_filter=None, hash_filter=None, query="", scan_batch_size=0, conflict_ids=None):
     """Yield at most page_size visible nodes from one local class in order."""
+    if class_name == '_User':
+        from system_user_directory import source_for, list_nodes
+        directory = source_for(repo.config_uid, class_name)
+        if directory:
+            def sort_key(row):
+                return (_nodes_mod._ordered_index.creation_key(row), str(repo.config_uid), str(repo.id), class_name, str(row['_id']))
+            for row in sorted(list_nodes(directory, q=query), key=sort_key, reverse=True):
+                if boundary is not None and sort_key(row) >= boundary:
+                    continue
+                if _section_tag_matches(tag_filter, row['_data'], row['_id'], conflict_ids):
+                    yield dict(row, _section_storage_id=row['_id'])
+                    if accepted_count() >= page_size:
+                        break
+            return
     source = os.path.join("node_storage", f"{class_name}_{repo.config_uid}.sqlite")
     if not os.path.isfile(source):
         return
@@ -14645,7 +14921,7 @@ def _section_creation_candidates(repo, class_name, boundary, tag_filter, accepte
             node_id = record.get("_id") or data.get("_id") or ""
             if not _client_user_can_access_node(repo.config_uid, class_name, node_id, data):
                 continue
-            if tag_filter and tag_filter not in [str(tag.get("id") or "") for tag in _normalize_node_tags(data)]:
+            if not _section_tag_matches(tag_filter, data, node_id, conflict_ids):
                 continue
             row = dict(record)
             row["_section_storage_id"] = str(storage_id)
@@ -14658,7 +14934,7 @@ def _section_creation_candidates(repo, class_name, boundary, tag_filter, accepte
 
 
 def _section_date_sort_candidates(repo, class_name, boundary, tag_filter, accepted_count, page_size,
-                                  date_path, field, descending, date_filter=None, hash_filter=None, numeric=False, scan_batch_size=0):
+                                  date_path, field, descending, date_filter=None, hash_filter=None, numeric=False, scan_batch_size=0, conflict_ids=None):
     """Yield visible date/numeric sorted records, including invalid values."""
     source = os.path.join("node_storage", f"{class_name}_{repo.config_uid}.sqlite")
     if not os.path.isfile(source):
@@ -14686,7 +14962,7 @@ def _section_date_sort_candidates(repo, class_name, boundary, tag_filter, accept
             node_id = record.get("_id") or data.get("_id") or ""
             if not _client_user_can_access_node(repo.config_uid, class_name, node_id, data):
                 continue
-            if tag_filter and tag_filter not in [str(tag.get("id") or "") for tag in _normalize_node_tags(data)]:
+            if not _section_tag_matches(tag_filter, data, node_id, conflict_ids):
                 continue
             row = dict(record)
             row["_section_storage_id"] = str(storage_id)
@@ -14697,7 +14973,7 @@ def _section_date_sort_candidates(repo, class_name, boundary, tag_filter, accept
 
 
 def _section_hash_sort_candidates(repo, class_name, boundary, tag_filter, accepted_count, page_size,
-                                  hash_path, delta_path, descending, date_filter=None, hash_filter=None, scan_batch_size=0):
+                                  hash_path, delta_path, descending, date_filter=None, hash_filter=None, scan_batch_size=0, conflict_ids=None):
     """Yield visible scalar hash-sorted records and their exact index keys."""
     source = os.path.join("node_storage", f"{class_name}_{repo.config_uid}.sqlite")
     if not os.path.isfile(source):
@@ -14729,7 +15005,7 @@ def _section_hash_sort_candidates(repo, class_name, boundary, tag_filter, accept
             node_id = record.get("_id") or data.get("_id") or ""
             if not _client_user_can_access_node(repo.config_uid, class_name, node_id, data):
                 continue
-            if tag_filter and tag_filter not in [str(tag.get("id") or "") for tag in _normalize_node_tags(data)]:
+            if not _section_tag_matches(tag_filter, data, node_id, conflict_ids):
                 continue
             row = dict(record)
             row["_section_storage_id"] = str(storage_id)
@@ -14743,15 +15019,19 @@ def _section_hash_sort_candidates(repo, class_name, boundary, tag_filter, accept
 @client_bp.route("/api/section_data")
 @login_required
 def api_section_data():
-    section_code = request.args.get("section_code", "")
-    section_config_uid = str(request.args.get("config_uid") or "").strip()
+    return _section_data_response(request.args)
+
+
+def _section_data_response(args, prepared=None):
+    section_code = args.get("section_code", "")
+    section_config_uid = str(args.get("config_uid") or "").strip()
     # Preserve the original query for embedding models.  q_lower is used only
     # by the local lexical checks for singleton/custom-process nodes.
-    q = (request.args.get("q") or "").strip()
+    q = (args.get("q") or "").strip()
     q_lower = q.lower()
-    index_name = (request.args.get("index_name") or "").strip()
-    index_value = request.args.get("index_value")
-    raw_index_filters = (request.args.get("index_filters") or "").strip()
+    index_name = (args.get("index_name") or "").strip()
+    index_value = args.get("index_value")
+    raw_index_filters = (args.get("index_filters") or "").strip()
     index_filters: List[Dict[str, Any]] = []
     if raw_index_filters:
         try:
@@ -14774,7 +15054,7 @@ def api_section_data():
                 "value": flt.get("value"),
                 "filter_type": str(flt.get("filter_type") or "").strip(),
             })
-    tag_filter = (request.args.get("tag") or "").strip()
+    tag_filter = (args.get("tag") or "").strip()
 
     if section_code == RAW_NODES_SECTION_CODE:
         items, meta = _build_raw_node_items(q=q)
@@ -14786,7 +15066,13 @@ def api_section_data():
             "meta": meta,
         }))
 
-    repos = models.Repo.query.filter_by(user_id=_ngenie_effective_user_id()).all()
+    if prepared is None:
+        repo_query = models.Repo.query.filter_by(user_id=_ngenie_effective_user_id())
+        if section_config_uid:
+            repo_query = models.Repo.query.filter_by(user_id=_ngenie_effective_user_id(), config_uid=section_config_uid)
+        repos = repo_query.all()
+    else:
+        repos, available_sections, extension_state, extension_rows = prepared
     if section_config_uid:
         scoped_repo = next((r for r in repos if str(r.config_uid or "") == section_config_uid), None)
         if scoped_repo is None:
@@ -14798,7 +15084,9 @@ def api_section_data():
         if section_code not in scoped_codes and section_code not in (DASHBOARD_SECTION_CODE, RAW_NODES_SECTION_CODE):
             return jsonify({"ok": False, "error": "section not found in configuration"}), 404
         repos = [scoped_repo]
-    extension_state = _client_extension_load_state()
+    if prepared is None:
+        extension_state = _client_extension_load_state()
+        extension_rows = _client_extension_raw_rows()
     extension_section_meta = _client_extension_section(extension_state, section_code)
     if section_code not in (RAW_NODES_SECTION_CODE, DASHBOARD_SECTION_CODE):
         configured_section_meta, configured_section_repo = _client_extension_config_section_meta_with_repo(repos, section_code)
@@ -14807,7 +15095,7 @@ def api_section_data():
     section_form_url = ""
     stored_list_view = _client_db_section_form_ref(configured_section_repo, section_code, "web_list_view") if configured_section_meta is not None else ""
     default_list_view = "table" if (stored_list_view or (configured_section_meta or {}).get("web_list_view")) == "table" else "grid"
-    requested_list_view = request.args.get("view")
+    requested_list_view = args.get("view")
     # Old API callers receive cards unless they opt into the new view parameter.
     list_view = default_list_view if requested_list_view == "auto" else (requested_list_view if requested_list_view in ("table", "grid") else "grid")
     if section_code == DASHBOARD_SECTION_CODE:
@@ -14848,15 +15136,17 @@ def api_section_data():
             except Exception:
                 section_form_url = ""
     section_is_extension = extension_section_meta is not None
-    section_allow_extensions = True if section_is_extension else _client_extension_bool(
-        (configured_section_meta or {}).get("allow_client_extensions"), default=True
-    ) if configured_section_meta is not None else False
+    section_allow_extensions = client_extensions_enabled() and (
+        section_is_extension or (configured_section_meta is not None and _client_extension_bool(
+            configured_section_meta.get("allow_client_extensions"), default=True)))
     is_dashboard = section_code == DASHBOARD_SECTION_CODE
     # The browser may still be on a section that became unavailable after role
     # changes.  Redirect it to the current default section instead of returning
     # an empty payload that looks like data disappeared.
     try:
-        available_sections = _with_received_nodes_section(build_global_sections(repos, models.db), repos) if repos else []
+        if prepared is None:
+            available_sections = _with_received_nodes_section(
+                build_global_sections(repos, models.db, extension_state, extension_rows), repos) if repos else []
         valid_codes = {str(s.get("code") or "") for s in available_sections}
         scoped_section_exists = True
         if section_config_uid:
@@ -14881,9 +15171,9 @@ def api_section_data():
     except Exception as e:
         print("section validity check failed:", e)
 
-    section_page_size = 50
+    section_page_size = number_setting("NODA_WEB_SECTION_PAGE_SIZE")
     try:
-        raw_hidden_classes = json.loads(request.args.get("hidden_classes") or "[]")
+        raw_hidden_classes = json.loads(args.get("hidden_classes") or "[]")
         hidden_classes = {str(x) for x in raw_hidden_classes[:1000] if isinstance(x, str)} if isinstance(raw_hidden_classes, list) else set()
     except (ValueError, TypeError):
         hidden_classes = set()
@@ -14950,7 +15240,7 @@ def api_section_data():
                 break
     if generic_filters:
         date_filter_request = hash_filter_request = None
-    section_paging = (request.args.get("paging") == "1" and not is_dashboard and
+    section_paging = (args.get("paging") == "1" and not is_dashboard and
                       compatible_filter and not section_form_url)
     # Remote repositories keep their existing contract until they expose the
     # same global cursor and access semantics.
@@ -15111,8 +15401,8 @@ def api_section_data():
                     cls._defined_index_delta_path(index_id, repo.config_uid), variants, negate)
             if not section_paging:
                 break
-    sort_header = str(request.args.get("sort_header") or "").strip()
-    sort_direction = str(request.args.get("sort_direction") or "asc").lower()
+    sort_header = str(args.get("sort_header") or "").strip()
+    sort_direction = str(args.get("sort_direction") or "asc").lower()
     if sort_direction not in ("asc", "desc"):
         return jsonify({"ok": False, "error": "Invalid sort direction"}), 400
     sortable_dates = {}
@@ -15221,7 +15511,7 @@ def api_section_data():
     sort_signature = json.dumps([sort_header, sort_direction if sort_header else ""], ensure_ascii=False, separators=(",", ":"))
     filter_signature = json.dumps(index_filters, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     page_boundary = None
-    raw_cursor = request.args.get("cursor")
+    raw_cursor = args.get("cursor")
     if section_paging and raw_cursor:
         try:
             token = json.loads(raw_cursor)
@@ -15280,7 +15570,7 @@ def api_section_data():
         specs = parse_table_spec(spec)
         # Cards do not display table cells.  The browser explicitly opts in;
         # other API callers keep the complete payload by default.
-        if list_view == "grid" and request.args.get("omit_grid_table_values") == "1":
+        if list_view == "grid" and args.get("omit_grid_table_values") == "1":
             return [title or "" for title, _, _ in specs], {}
         headers = []
         values = {}
@@ -15445,6 +15735,7 @@ def api_section_data():
                 "commands": cmds,
                 "repo_uid": repo.config_uid,
                 "class_type": _class_type_value(c),
+                "system_user_source": bool(c.get("system_user_source")),
                 "projection_type": str(c.get("projection_type") or ""),
                 "dashboard_enabled": _class_dashboard_enabled(c),
                 "dashboard_width": str(c.get("dashboard_width") or c.get("dashboardWidth") or "100"),
@@ -15539,6 +15830,7 @@ def api_section_data():
                     "is_projection": _is_projection_class_type(c),
                     "projection_type": str(c.get("projection_type") or ""),
                     "display_image_html": display_image_html,
+                    "workspace_tab_title": _node_workspace_tab_title(c, cn, node_id, data),
                     "tags": _normalize_node_tags(data),
                     "table_values": tv,
                     "use_standard_commands": bool(std_map.get((repo.id, cn), False)),
@@ -15552,8 +15844,12 @@ def api_section_data():
                 continue
 
             # data_node
+            engine = current_app.extensions.get('server_exchange')
+            conflict_ids = engine.open_conflict_nodes(repo.config_uid, cn) if engine and _client_repo_is_local(repo) else set()
             try:
-                if section_paging:
+                if tag_filter == EXCHANGE_CONFLICT_TAG and not conflict_ids:
+                    nodes = []
+                elif section_paging:
                     class_start = len(merged)
                     if date_filter_request and (repo.id, cn) not in date_filter_by_class:
                         nodes = []
@@ -15563,7 +15859,7 @@ def api_section_data():
                         nodes = []
                     elif ranked_page:
                         nodes = _section_ranked_candidates(repo, cn, page_boundary, tag_filter,
-                            lambda: len(merged) - class_start, section_page_size + 1, q, parsed)
+                            lambda: len(merged) - class_start, section_page_size + 1, q, parsed, conflict_ids)
                     elif sort_target:
                         sort_index = sort_target.get((repo.id, cn))
                         if not sort_index:
@@ -15574,20 +15870,21 @@ def api_section_data():
                                 sort_index[1], sort_index[2], sort_direction == "desc",
                                 date_filter=date_filter_by_class.get((repo.id, cn)),
                                 hash_filter=hash_filter_by_class.get((repo.id, cn)),
-                                numeric=sort_index[0] == "number", scan_batch_size=128 if generic_filters else 0)
+                                numeric=sort_index[0] == "number", scan_batch_size=128 if generic_filters else 0,
+                                conflict_ids=conflict_ids)
                         else:
                             nodes = _section_hash_sort_candidates(repo, cn, page_boundary, tag_filter,
                                 lambda: len(merged) - class_start, section_page_size + 1,
                                 sort_index[1], sort_index[3], sort_direction == "desc",
                                 date_filter=date_filter_by_class.get((repo.id, cn)),
                                 hash_filter=hash_filter_by_class.get((repo.id, cn)),
-                                scan_batch_size=128 if generic_filters else 0)
+                                scan_batch_size=128 if generic_filters else 0, conflict_ids=conflict_ids)
                     else:
                         nodes = _section_creation_candidates(repo, cn, page_boundary, tag_filter,
                             lambda: len(merged) - class_start, section_page_size + 1,
                             date_filter=date_filter_by_class.get((repo.id, cn)),
                             hash_filter=hash_filter_by_class.get((repo.id, cn)), query=q,
-                            scan_batch_size=128 if generic_filters else 0)
+                            scan_batch_size=128 if generic_filters else 0, conflict_ids=conflict_ids)
                     if generic_filters:
                         generic_class = generic_filter_classes.get((repo.id, cn))
                         nodes = (_section_filter_candidates(nodes, generic_class[0], repo.config_uid,
@@ -15598,7 +15895,7 @@ def api_section_data():
                         config_uid=repo.config_uid,
                         class_name=cn,
                         q=q,
-                        limit=DEFAULT_LIMIT_PER_CLASS,
+                        limit=section_page_size,
                         index_name=index_name,
                         index_value=index_value,
                         index_filters=index_filters,
@@ -15623,14 +15920,19 @@ def api_section_data():
                     if not _client_user_can_access_node(repo.config_uid, cn, node_id, data if isinstance(data, dict) else {}):
                         continue
 
-                    item_tag_ids = remember_tags(data, bool(c.get("show_tag_cloud")))
+                    tag_data = data
+                    if conflict_ids and _client_exchange_node_id(node_id) in conflict_ids:
+                        current_tags = data.get('_tags')
+                        tags = list(current_tags) if isinstance(current_tags, list) else []
+                        tag_data = dict(data, _tags=[*tags, {'id': EXCHANGE_CONFLICT_TAG, 'color': '#FFC107'}])
+                    item_tag_ids = remember_tags(tag_data, bool(c.get("show_tag_cloud")))
                     if tag_filter and tag_filter not in item_tag_ids:
                         continue
 
                     # cover html for web (priority: display_image_web else cover_image)
                     display_image_html = ""
                     if list_view != "table":
-                        display_image_html = build_cover_html(cover_render_layout, data, cn, node_id, bool(c.get("show_tag_cloud")), repo_render_cache)
+                        display_image_html = build_cover_html(cover_render_layout, tag_data, cn, node_id, bool(c.get("show_tag_cloud")), repo_render_cache)
                     # try:
                     #     if (cover_web_layout or "").strip():
                     #         display_image_html = str(render_nodalayout_html(cover_web_layout, data))
@@ -15654,6 +15956,7 @@ def api_section_data():
                         "data": data,
                         "class_key": f"{int(repo.id)}:{cn}",
                         "is_custom_process": False,
+                        "system_user_source": bool(c.get("system_user_source")),
                         "_created_at": n.get("_created_at") or "",
                         "_section_storage_id": n.get("_section_storage_id") or str(node_id),
                         "_section_sort_value": n.get("_section_sort_value"),
@@ -15661,7 +15964,8 @@ def api_section_data():
                         "is_projection": False,
                         "projection_type": "",
                         "display_image_html": display_image_html,
-                        "tags": _normalize_node_tags(data),
+                        "workspace_tab_title": _node_workspace_tab_title(c, cn, node_id, data),
+                        "tags": _normalize_node_tags(tag_data),
                         "table_values": tv,
                         "use_standard_commands": bool(std_map.get((repo.id, cn), False)),
                         "repo_uid": repo.config_uid,
@@ -15678,10 +15982,10 @@ def api_section_data():
     # Account-level client extensions use RawNode for document transport and
     # server-side metadata for sections/classes. They are merged into the same
     # section payload as normal configured classes.
-    if not is_dashboard:
+    if not is_dashboard and client_extensions_enabled():
         try:
             ext_items, ext_classes_ui, ext_tags = _client_extension_items_for_section(
-                section_code, extension_state, repos, q=q, tag_filter=tag_filter
+                section_code, extension_state, repos, q=q, tag_filter=tag_filter, raw_rows=extension_rows
             )
             if ext_items:
                 if sort_target:
@@ -16368,10 +16672,26 @@ def api_extension_raw_node_save():
     if embedded:
         new_payload["_class"] = embedded
     try:
-        _client_extension_store_raw(raw_node_id, new_payload, uid)
+        from .extension_reactive import calculate
+        documents, rows = _extension_reactive_documents(int(uid))
+        key = (str(merged.get(_CLIENT_EXT_CLASS) or '_raw'), str(merged.get('_id') or raw_node_id))
+        documents[key] = merged
+        rows[key] = obj
+        changed = calculate(documents, {key})
+        new_payload['_data'] = documents[key]
+        obj.payload_json = new_payload
+        obj.updated_at = datetime.now(timezone.utc)
+        for changed_key in {(c, n) for c, n, _ in changed} - {key}:
+            target = rows[changed_key]
+            target_payload = dict(_raw_node_payload(target))
+            target_payload['_data'] = documents[changed_key]
+            target.payload_json = target_payload
+            target.updated_at = datetime.now(timezone.utc)
+        models.db.session.commit()
     except Exception as e:
+        models.db.session.rollback()
         return jsonify({"ok": False, "error": str(e)}), 500
-    return jsonify({"ok": True, "node_id": merged["_id"], "raw_node_id": raw_node_id})
+    return jsonify({"ok": True, "node_id": merged["_id"], "raw_node_id": raw_node_id, "data": documents[key]})
 
 
 @client_bp.route("/api/extensions/raw-node/delete", methods=["POST"])
@@ -16414,11 +16734,13 @@ def api_node_create():
         cmeta = (parsed or {}).get("classes", {}).get(class_name) if isinstance(parsed, dict) else None
         if not isinstance(cmeta, dict):
             return jsonify({"ok": False, "error": "Forbidden"}), 403
-        if _is_singleton_class_type(cmeta):
-            return jsonify({"ok": False, "error": "singleton process cannot be created here"}), 400
+        if cmeta.get("system_user_source") or _is_singleton_class_type(cmeta):
+            return jsonify({"ok": False, "error": "This class cannot be created here"}), 400
     except Exception:
         return jsonify({"ok": False, "error": "Forbidden"}), 403
 
+    if not _client_extension_class_allowed(cmeta) and extension_metadata(initial_data):
+        return jsonify({"ok": False, "error": "Client extensions are disabled for this class"}), 403
     initial_data = _client_extension_apply_configured_template(repo.config_uid, class_name, cmeta, initial_data)
 
     base_url = (repo.base_url or "").strip().rstrip("/")
@@ -16464,8 +16786,8 @@ def api_node_delete():
         cmeta = (parsed or {}).get("classes", {}).get(class_name) if isinstance(parsed, dict) else None
         if not isinstance(cmeta, dict):
             return jsonify({"ok": False, "error": "Forbidden"}), 403
-        if _is_singleton_class_type(cmeta):
-            return jsonify({"ok": False, "error": "singleton process cannot be deleted"}), 400
+        if cmeta.get("system_user_source") or _is_singleton_class_type(cmeta):
+            return jsonify({"ok": False, "error": "This class cannot be deleted here"}), 400
     except Exception:
         return jsonify({"ok": False, "error": "Forbidden"}), 403
     if _client_repo_is_local(repo) and not _client_user_can_access_node(repo.config_uid, class_name, node_id, {}):
@@ -17174,6 +17496,7 @@ def print_form_open(repo_id: int, print_class_name: str):
     return render_template(
         "client/node_form.html",
         title=f"{print_class_name} — {base_class_name}/{base_node_id}",
+        workspace_tab_title=_node_workspace_tab_title(print_cls, print_class_name, print_node_id, print_data),
         node_id=print_node_id,
         discussion_node_id=print_node_id,
         class_name=print_class_name,
@@ -17735,6 +18058,76 @@ def api_node_movements():
     })
 
 
+EXCHANGE_CONFLICT_TAG = 'Конфликт обмена'
+
+
+def _client_exchange_node_id(node_id):
+    raw = str(node_id)
+    try:
+        return str(_nodes_mod.parse_uid_any(raw)[2] or raw)
+    except ValueError:
+        return raw
+
+
+def _client_exchange_conflicts(repo, cls, node_id, data):
+    engine = current_app.extensions.get('server_exchange')
+    if not engine or not _client_repo_is_local(repo) or not data:
+        return []
+    from server_exchange import ExchangeError
+    try:
+        uid = _client_exchange_node_id(node_id)
+        conflicts = engine.node_conflicts(repo.config_uid, cls, uid)
+    except (ExchangeError, sqlite3.Error):
+        return []
+    result = []
+    identity = {'_id': _nodes_mod.normalize_own_uid(repo.config_uid, cls, uid), '_class': cls}
+    for row in conflicts:
+        msg = json.loads(row['proposed'])
+        candidate = msg.get('data')
+        live = row['live_data'] if row['live_data'] is not None else data
+        if not live or not _client_user_can_access_node(repo.config_uid, cls, node_id, dict(live, **identity), cached=False):
+            continue
+        visible = isinstance(candidate, dict) and _client_user_can_access_node(
+            repo.config_uid, cls, node_id, dict(candidate, **identity), cached=False)
+        result.append(dict(id=row['id'], reason=row['reason'], peer=row['peer'], version=row['live_version'] or 0,
+                           current=live, candidate=candidate if visible else None, can_keep=not live.get('_read_only'),
+                           can_accept=visible and not live.get('_read_only') and
+                           msg['kind'] == 'proposal' and row['live_status'] == 'upsert'))
+    return result
+
+
+@client_bp.route('/exchange-conflict/<config_uid>/<class_name>/<path:node_id>', methods=['POST'])
+@login_required
+def resolve_exchange_conflict(config_uid, class_name, node_id):
+    repo = _get_repo_by_config_uid_or_404(config_uid)
+    engine = current_app.extensions.get('server_exchange')
+    if not engine or not _client_repo_is_local(repo) or not _client_user_can_access_class(config_uid, class_name):
+        abort(403)
+    token = session.get('_client_exchange_csrf') or ''
+    if not token or not hmac.compare_digest(token.encode(), request.form.get('csrf', '').encode()):
+        abort(403)
+
+    def authorize(current, candidate):
+        internal = _client_exchange_node_id(node_id)
+        identity = {'_id': _nodes_mod.normalize_own_uid(config_uid, class_name, internal), '_class': class_name}
+        return bool(current and not current.get('_read_only') and
+                    _client_user_can_access_node(config_uid, class_name, node_id, dict(current, **identity), cached=False) and
+                    (candidate is None or _client_user_can_access_node(config_uid, class_name, node_id, dict(candidate, **identity), cached=False)))
+
+    from server_exchange import ConcurrentWrite
+    try:
+        engine.resolve_conflict(config_uid, class_name, request.form.get('conflict', ''),
+                                request.form.get('decision'), int(request.form.get('reviewed_version', '')),
+                                node_id=_client_exchange_node_id(node_id), authorize=authorize)
+    except PermissionError:
+        abort(403)
+    except (ValueError, ConcurrentWrite) as exc:
+        flash(str(exc), 'danger')
+    else:
+        flash('Конфликт обмена разрешён.', 'success')
+    return redirect(url_for('client.node_form', config_uid=config_uid, class_name=class_name, node_id=node_id))
+
+
 @client_bp.route("/node/<path:config_uid>/<path:class_name>/<path:node_id>")
 @login_required
 def node_form(config_uid: str, class_name: str, node_id: str):
@@ -17821,6 +18214,7 @@ def node_form(config_uid: str, class_name: str, node_id: str):
     layout = None
     node_data: Dict[str, Any] = {}
     ui_plugins = None
+    ui_message = None
 
     try:
         # ---------------- REMOTE ----------------
@@ -17984,6 +18378,8 @@ def node_form(config_uid: str, class_name: str, node_id: str):
         return render_template(
             "client/node_form.html",
             title=f"{class_name}/{node_id}",
+            workspace_embedded=request.args.get("workspace") == "1",
+            workspace_tab_title=_node_workspace_tab_title(cls, class_name, node_id, editable_data),
             node_id=node_id,
             class_name=class_name,
             repo=repo,
@@ -17992,6 +18388,7 @@ def node_form(config_uid: str, class_name: str, node_id: str):
             layout_html="",
             node_data=node_data,
             data_json=data_json,
+            system_user_source=bool(cls.get('system_user_source')),
             use_standard_commands=use_std,
             has_onshowweb=has_onshowweb,
             api_event_web=(url_for("client.api_common_event_web") if request.args.get("section_form") == "1" else url_for("client.api_node_event_web")),
@@ -18042,7 +18439,8 @@ def node_form(config_uid: str, class_name: str, node_id: str):
     # fields around the configured form. Android uses the same _extension_layout
     # convention, so one document renders identically on both clients.
     layout = resolve_common_layout(parsed, layout)
-    layout = _client_extension_merge_layout(layout, node_data)
+    if client_extensions_enabled():
+        layout = _client_extension_merge_layout(layout, node_data)
 
     # Install Reactive default formulas before the first HTML render.  This is
     # intentionally server-side as well as in the editor API: a calculated
@@ -18084,15 +18482,31 @@ def node_form(config_uid: str, class_name: str, node_id: str):
         except Exception:
             layout_html = ""
 
+    system_user_source = bool(cls.get('system_user_source'))
+    system_user_readonly = False
+    if system_user_source:
+        from system_user_directory import source_for, can_edit
+        source = source_for(config_uid, class_name)
+        if source and not can_edit(source, current_user):
+            use_std = False
+            system_user_readonly = True
     editable_data = node_data if isinstance(node_data, dict) else {}
     try:
         data_json = json.dumps(editable_data, ensure_ascii=False, indent=2)
     except Exception:
         data_json = "{}"
 
+    exchange_conflicts = _client_exchange_conflicts(repo, class_name, node_id, editable_data)
+    exchange_csrf = ''
+    if exchange_conflicts:
+        exchange_csrf = session.get('_client_exchange_csrf') or secrets.token_urlsafe(32)
+        session['_client_exchange_csrf'] = exchange_csrf
+
     return render_template(
         "client/node_form.html",
         title=f"{class_name}/{node_id}",
+        workspace_embedded=request.args.get("workspace") == "1",
+        workspace_tab_title=_node_workspace_tab_title(cls, class_name, node_id, editable_data),
         node_id=node_id,
         class_name=class_name,
         repo=repo,
@@ -18101,6 +18515,8 @@ def node_form(config_uid: str, class_name: str, node_id: str):
         layout_html=layout_html,
         node_data=node_data,
         data_json=data_json,
+        system_user_source=system_user_source,
+        system_user_readonly=system_user_readonly,
         use_standard_commands=use_std,
         has_onshowweb=has_onshowweb,
         api_event_web=(url_for("client.api_common_event_web") if request.args.get("section_form") == "1" else url_for("client.api_node_event_web")),
@@ -18136,8 +18552,10 @@ def node_form(config_uid: str, class_name: str, node_id: str):
         class_obj=cls,
         is_raw_node=False,
         extension_managed=False,
+        exchange_conflicts=exchange_conflicts,
+        exchange_csrf=exchange_csrf,
         can_extend_node=_client_extension_class_allowed(cls),
-        extension_node_classes=_client_extension_node_class_choices(),
+        extension_node_classes=_client_extension_node_class_choices() if _client_extension_class_allowed(cls) else [],
     )
 
 
@@ -18184,6 +18602,8 @@ def raw_node_form(raw_node_id: str):
         _client_extension_bool(node_data.get(_CLIENT_EXT_MANAGED), default=False)
         and int(getattr(obj, "owner_user_id", 0) or 0) == int(_ngenie_effective_user_id() or 0)
     )
+    if not client_extensions_enabled() and _client_extension_is_raw_obj(obj):
+        abort(403)
 
     repo, parsed, cls = _resolve_raw_node_class(payload, class_name)
     if repo is None:
@@ -18250,7 +18670,8 @@ def raw_node_form(raw_node_id: str):
         )
 
     layout = resolve_common_layout(parsed, layout)
-    layout = _client_extension_merge_layout(layout, node_data)
+    if client_extensions_enabled():
+        layout = _client_extension_merge_layout(layout, node_data)
     if layout is not None and isinstance(node_data, dict):
         try:
             _fill_nodeinput_views(repo, parsed, layout, node_data)
@@ -18277,6 +18698,8 @@ def raw_node_form(raw_node_id: str):
     return render_template(
         "client/node_form.html",
         title=f"{RAW_NODES_SECTION_NAME} — {class_name or 'raw-node'}/{node_id}",
+        workspace_embedded=request.args.get("workspace") == "1",
+        workspace_tab_title=_node_workspace_tab_title(cls, class_name, node_id, node_data),
         node_id=node_id,
         class_name=class_name or "raw-node",
         repo=repo,
@@ -18321,8 +18744,8 @@ def raw_node_form(raw_node_id: str):
         is_raw_node=True,
         discussion_node_id=str(raw_node_id or ""),
         extension_managed=extension_managed,
-        can_extend_node=True if extension_managed else _client_extension_class_allowed(cls),
-        extension_node_classes=_client_extension_node_class_choices(),
+        can_extend_node=client_extensions_enabled() and (extension_managed or _client_extension_class_allowed(cls)),
+        extension_node_classes=_client_extension_node_class_choices() if extension_managed or _client_extension_class_allowed(cls) else [],
     )
 
 
@@ -18579,7 +19002,7 @@ def _public_s3_url_for_key(object_key: str) -> str:
     bucket = str(getattr(main, "S3_BUCKET", "") or "").strip("/")
     if not endpoint or not bucket:
         raise RuntimeError("S3 settings are not configured")
-    return f"{endpoint}/{bucket}/{str(object_key).lstrip('/')}"
+    return s3_public_url(endpoint, bucket, object_key)
 
 
 def _upload_userfile_to_s3(file_storage, *, owner_id: str, filename: str, content_type: str) -> str:
@@ -19024,6 +19447,8 @@ def _api_raw_node_event_web(j: Dict[str, Any]):
         return jsonify({"ok": False, "error": "forbidden"}), 403
 
     payload_json = _raw_node_payload(obj)
+    if not client_extensions_enabled() and _client_extension_is_raw_obj(obj):
+        return jsonify({"ok": False, "error": "Client extensions are disabled on this server"}), 403
     embedded_class = _extract_raw_node_class_json(payload_json)
     if not embedded_class:
         return None
@@ -20290,6 +20715,8 @@ def _refresh_local_repo_config_cache(repo) -> None:
             except Exception:
                 old_cfg = None
         if isinstance(old_cfg, dict) and str(old_cfg.get("last_modified") or "") == db_stamp:
+            if not _repo_cfg_locked_by_ngenie_code(old_cfg) and _sync_repo_config_metadata(repo, old_cfg):
+                models.db.session.commit()
             return
 
         actor = _client_repo_actor(repo)
@@ -20305,6 +20732,7 @@ def _refresh_local_repo_config_cache(repo) -> None:
 
         cfg_json = json.dumps(cfg, ensure_ascii=False)
         changed = old_cfg != cfg
+        metadata_changed = _sync_repo_config_metadata(repo, cfg)
         if not row:
             row = models.RepoConfig(repo_id=repo.id, config_json=cfg_json)
             models.db.session.add(row)
@@ -20319,7 +20747,9 @@ def _refresh_local_repo_config_cache(repo) -> None:
                 repo.config_cached_at = row.updated_at
             except Exception:
                 pass
+        if changed or metadata_changed:
             models.db.session.commit()
+        if changed:
             _invalidate_repo_config_mem(repo.id)
     except Exception as e:
         try:
@@ -20654,6 +21084,23 @@ def api_class_nodes():
     # reserved _User class, whose nodes belong to the owner's hidden _System
     # configuration rather than to the current business repository.
     if class_name == "_User":
+        from system_user_directory import source_for, list_nodes
+        repo = _get_repo_or_404(repo_id) if repo_id else None
+        source = source_for(repo.config_uid, class_name) if repo else None
+        if source:
+            rows = list_nodes(source, current_user, select_only=True, q=q,
+                              index_name=request.args.get('index_name', ''), index_value=request.args.get('index_value'))
+            try:
+                offset = max(0, int(request.args.get('cursor') or 0))
+            except ValueError:
+                offset = 0
+            limit = max(1, min(200, limit))
+            return jsonify({'ok': True, 'has_more': offset + limit < len(rows),
+                'next_cursor': str(offset + limit) if offset + limit < len(rows) else None, 'items': [
+                {'uid': row['_data']['_id'], '_id': row['_id'], '_class': '_User',
+                 '_view': row['_data']['_view'], 'cover_html': '', 'data': row['_data'],
+                 'repo_id': repo.id, 'repo_uid': repo.config_uid}
+                for row in rows[offset:offset+limit]]})
         return jsonify({
             "ok": True,
             "items": _client_system_user_picker_items(q=q, limit=limit),

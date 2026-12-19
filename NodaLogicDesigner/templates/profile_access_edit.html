@@ -1,10 +1,116 @@
 {% extends "base.html" %}
 {% block title %}{{ _('Profile access') }}{% endblock %}
 
+{% macro class_editor(key, access, rules, field_meta, handler_code) %}
+<div class="accordion-body">
+  <div class="d-flex justify-content-end mb-3">
+    <button class="btn btn-sm btn-outline-danger" type="button" data-remove-class="{{ key }}">{{ _('Remove from profile') }}</button>
+  </div>
+
+  <div class="form-check form-switch mb-3">
+    <input class="form-check-input" type="checkbox" name="rls_enabled_{{ key }}" id="rls_enabled_{{ key }}" {% if access and access.rls_enabled %}checked{% endif %}>
+    <label class="form-check-label" for="rls_enabled_{{ key }}">{{ _('Enable row-level security for this class') }}</label>
+  </div>
+
+  <div class="row g-3 mb-3">
+    <div class="col-md-4">
+      <label class="form-label">{{ _('RLS mode') }}</label>
+      <select class="form-select" name="rls_mode_{{ key }}">
+        {% set mode = access.rls_mode if access else 'allow' %}
+        <option value="allow" {% if mode != 'deny' %}selected{% endif %}>{{ _('Allow listed rows') }}</option>
+        <option value="deny" {% if mode == 'deny' %}selected{% endif %}>{{ _('Deny listed rows') }}</option>
+      </select>
+    </div>
+    <div class="col-md-8">
+      <label class="form-label">{{ _('Table rules') }}</label>
+      <div class="form-text mb-1">{{ _('Each row: field | operator | value type | values. All rows must match.') }}</div>
+    </div>
+  </div>
+
+  <div class="table-responsive">
+    <table class="table table-sm align-middle rls-table" data-rls-table="{{ key }}">
+      <thead>
+        <tr>
+          <th class="rls-field-col">{{ _('Field') }}</th>
+          <th class="rls-op-col">{{ _('Operator') }}</th>
+          <th class="rls-type-col">{{ _('Value type') }}</th>
+          <th>{{ _('Values') }}</th>
+          <th class="rls-actions-col"></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for rule in (rules or [{}]) %}
+          {% set vtype = rule.get('value_type') or rule.get('type') or 'string' %}
+          {% set op = rule.get('op') or 'in' %}
+          {% set vals = rule.get('values') or [] %}
+          <tr data-value-type="{{ vtype }}">
+            <td>
+              <input class="form-control form-control-sm" list="fields_{{ key }}" name="rls_field_{{ key }}" value="{{ rule.get('field') or '' }}" data-rls-field>
+            </td>
+            <td>
+              <select class="form-select form-select-sm" name="rls_op_{{ key }}" data-operator-select>
+                <option value="in" {% if op in ['in','list','in_list'] %}selected{% endif %}>{{ _('in list') }}</option>
+                <option value="not_in" {% if op in ['not_in','not','not in'] %}selected{% endif %}>{{ _('not in list') }}</option>
+                <option value="=" {% if op in ['=','eq','equal','equals'] %}selected{% endif %}>=</option>
+                <option value="!=" {% if op in ['!=','<>','ne','neq','not_equal','not equal'] %}selected{% endif %}>!=</option>
+              </select>
+            </td>
+            <td>
+              <select class="form-select form-select-sm" name="rls_value_type_{{ key }}" data-value-type-select>
+                <option value="string" {% if vtype in ['string','str','text',''] %}selected{% endif %}>{{ _('String') }}</option>
+                <option value="number" {% if vtype in ['number','numeric','int','integer','float'] %}selected{% endif %}>{{ _('Number') }}</option>
+                <option value="boolean" {% if vtype in ['boolean','bool'] %}selected{% endif %}>{{ _('Boolean') }}</option>
+                <option value="date" {% if vtype in ['date','datetime'] %}selected{% endif %}>{{ _('Date') }}</option>
+                <option value="node" {% if vtype in ['node','nodelink','nodeinput'] %}selected{% endif %}>{{ _('Node class') }}</option>
+              </select>
+            </td>
+            <td class="rls-values-cell">
+              <input type="hidden" name="rls_values_{{ key }}" value="{{ vals|join(', ') }}" data-values-input>
+              <div class="rls-manual-values-wrap">
+                <input class="form-control form-control-sm rls-manual-values" value="{{ vals|join(', ') }}" data-manual-values>
+                <div class="form-text" data-values-hint></div>
+              </div>
+              <div class="rls-node-controls mt-1">
+                <div class="rls-node-source">
+                  <select class="form-select form-select-sm" name="rls_ref_config_uid_{{ key }}" data-node-config>
+                    <option value="">{{ _('Configuration') }}</option>
+                    {% for c in value_source_configs %}<option value="{{ c.uid }}" {% if rule.get('ref_config_uid') == c.uid %}selected{% endif %}>{{ c.name }}</option>{% endfor %}
+                  </select>
+                  <select class="form-select form-select-sm" name="rls_ref_class_name_{{ key }}" data-node-class data-selected-class="{{ rule.get('ref_class_name') or '' }}">
+                    <option value="">{{ _('Class') }}</option>
+                  </select>
+                </div>
+                <div class="rls-node-single-wrap input-group input-group-sm mb-2">
+                  <input class="form-control" readonly placeholder="{{ _('No node selected') }}" data-node-single-view>
+                  <button class="btn btn-outline-secondary" type="button" data-open-node-picker>{{ _('Choose') }}</button>
+                  <button class="btn btn-outline-secondary" type="button" data-clear-node-single>&times;</button>
+                </div>
+                <div class="rls-node-list-wrap">
+                  <div class="rls-selected-values" data-selected-node-values></div>
+                  <button class="btn btn-sm btn-outline-primary" type="button" data-open-node-picker>{{ _('Add node') }}</button>
+                </div>
+                <div class="form-text" data-node-values-hint></div>
+              </div>
+            </td>
+            <td><button class="btn btn-sm btn-outline-danger" type="button" data-remove-rule>&times;</button></td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <datalist id="fields_{{ key }}">
+    {% for f in field_meta %}<option value="{{ f.name }}">{{ f.caption }} · {{ f.type }}</option>{% endfor %}
+  </datalist>
+  <button class="btn btn-sm btn-outline-secondary mb-3" type="button" data-add-rule="{{ key }}">{{ _('Add rule') }}</button>
+  <button class="btn btn-sm btn-outline-primary mb-3" type="button" data-generate-code="{{ key }}">{{ _('Generate code from table') }}</button>
+
+  <label class="form-label d-block">{{ _('RLS handler code') }}</label>
+  <textarea class="form-control profile-code-editor language-python" name="rls_handler_{{ key }}" data-code-editor="{{ key }}" spellcheck="false">{{ handler_code }}</textarea>
+  <div class="form-text">{{ _('The handler may set result=True/False, allow=True or deny=True. Empty code will be regenerated from the table on save.') }}</div>
+</div>
+{% endmacro %}
+
 {% block content %}
-<link rel="stylesheet" href="{{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism.min.css') }}">
-<script src="{{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-core.min.js') }}"></script>
-<script src="{{ asset_url('https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-python.min.js') }}"></script>
 
 <style>
   .profile-code-editor{display:block;width:100%;min-height:220px;white-space:pre;tab-size:4;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace;background:#f8f9fa;}
@@ -104,113 +210,10 @@
                     </button>
                   </h2>
                   <div id="c_{{ key }}" class="accordion-collapse collapse" data-bs-parent="#profileClassesAccordion">
-                    <div class="accordion-body">
-                      <div class="d-flex justify-content-end mb-3">
-                        <button class="btn btn-sm btn-outline-danger" type="button" data-remove-class="{{ key }}">{{ _('Remove from profile') }}</button>
-                      </div>
-
-                      <div class="form-check form-switch mb-3">
-                        <input class="form-check-input" type="checkbox" name="rls_enabled_{{ key }}" id="rls_enabled_{{ key }}" {% if access and access.rls_enabled %}checked{% endif %}>
-                        <label class="form-check-label" for="rls_enabled_{{ key }}">{{ _('Enable row-level security for this class') }}</label>
-                      </div>
-
-                      <div class="row g-3 mb-3">
-                        <div class="col-md-4">
-                          <label class="form-label">{{ _('RLS mode') }}</label>
-                          <select class="form-select" name="rls_mode_{{ key }}">
-                            {% set mode = access.rls_mode if access else 'allow' %}
-                            <option value="allow" {% if mode != 'deny' %}selected{% endif %}>{{ _('Allow listed rows') }}</option>
-                            <option value="deny" {% if mode == 'deny' %}selected{% endif %}>{{ _('Deny listed rows') }}</option>
-                          </select>
-                        </div>
-                        <div class="col-md-8">
-                          <label class="form-label">{{ _('Table rules') }}</label>
-                          <div class="form-text mb-1">{{ _('Each row: field | operator | value type | values. All rows must match.') }}</div>
-                        </div>
-                      </div>
-
-                      <div class="table-responsive">
-                        <table class="table table-sm align-middle rls-table" data-rls-table="{{ key }}">
-                          <thead>
-                            <tr>
-                              <th class="rls-field-col">{{ _('Field') }}</th>
-                              <th class="rls-op-col">{{ _('Operator') }}</th>
-                              <th class="rls-type-col">{{ _('Value type') }}</th>
-                              <th>{{ _('Values') }}</th>
-                              <th class="rls-actions-col"></th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {% set rules = row.rules if row.rules else [{}] %}
-                            {% for rule in rules %}
-                              {% set vtype = rule.get('value_type') or rule.get('type') or 'string' %}
-                              {% set op = rule.get('op') or 'in' %}
-                              {% set vals = rule.get('values') or [] %}
-                              <tr data-value-type="{{ vtype }}">
-                                <td>
-                                  <input class="form-control form-control-sm" list="fields_{{ key }}" name="rls_field_{{ key }}" value="{{ rule.get('field') or '' }}" data-rls-field>
-                                </td>
-                                <td>
-                                  <select class="form-select form-select-sm" name="rls_op_{{ key }}" data-operator-select>
-                                    <option value="in" {% if op in ['in','list','in_list'] %}selected{% endif %}>{{ _('in list') }}</option>
-                                    <option value="not_in" {% if op in ['not_in','not','not in'] %}selected{% endif %}>{{ _('not in list') }}</option>
-                                    <option value="=" {% if op in ['=','eq','equal','equals'] %}selected{% endif %}>=</option>
-                                    <option value="!=" {% if op in ['!=','<>','ne','neq','not_equal','not equal'] %}selected{% endif %}>!=</option>
-                                  </select>
-                                </td>
-                                <td>
-                                  <select class="form-select form-select-sm" name="rls_value_type_{{ key }}" data-value-type-select>
-                                    <option value="string" {% if vtype in ['string','str','text',''] %}selected{% endif %}>{{ _('String') }}</option>
-                                    <option value="number" {% if vtype in ['number','numeric','int','integer','float'] %}selected{% endif %}>{{ _('Number') }}</option>
-                                    <option value="boolean" {% if vtype in ['boolean','bool'] %}selected{% endif %}>{{ _('Boolean') }}</option>
-                                    <option value="date" {% if vtype in ['date','datetime'] %}selected{% endif %}>{{ _('Date') }}</option>
-                                    <option value="node" {% if vtype in ['node','nodelink','nodeinput'] %}selected{% endif %}>{{ _('Node class') }}</option>
-                                  </select>
-                                </td>
-                                <td class="rls-values-cell">
-                                  <input type="hidden" name="rls_values_{{ key }}" value="{{ vals|join(', ') }}" data-values-input>
-                                  <div class="rls-manual-values-wrap">
-                                    <input class="form-control form-control-sm rls-manual-values" value="{{ vals|join(', ') }}" data-manual-values>
-                                    <div class="form-text" data-values-hint></div>
-                                  </div>
-                                  <div class="rls-node-controls mt-1">
-                                    <div class="rls-node-source">
-                                      <select class="form-select form-select-sm" name="rls_ref_config_uid_{{ key }}" data-node-config>
-                                        <option value="">{{ _('Configuration') }}</option>
-                                        {% for c in value_source_configs %}<option value="{{ c.uid }}" {% if rule.get('ref_config_uid') == c.uid %}selected{% endif %}>{{ c.name }}</option>{% endfor %}
-                                      </select>
-                                      <select class="form-select form-select-sm" name="rls_ref_class_name_{{ key }}" data-node-class data-selected-class="{{ rule.get('ref_class_name') or '' }}">
-                                        <option value="">{{ _('Class') }}</option>
-                                      </select>
-                                    </div>
-                                    <div class="rls-node-single-wrap input-group input-group-sm mb-2">
-                                      <input class="form-control" readonly placeholder="{{ _('No node selected') }}" data-node-single-view>
-                                      <button class="btn btn-outline-secondary" type="button" data-open-node-picker>{{ _('Choose') }}</button>
-                                      <button class="btn btn-outline-secondary" type="button" data-clear-node-single>&times;</button>
-                                    </div>
-                                    <div class="rls-node-list-wrap">
-                                      <div class="rls-selected-values" data-selected-node-values></div>
-                                      <button class="btn btn-sm btn-outline-primary" type="button" data-open-node-picker>{{ _('Add node') }}</button>
-                                    </div>
-                                    <div class="form-text" data-node-values-hint></div>
-                                  </div>
-                                </td>
-                                <td><button class="btn btn-sm btn-outline-danger" type="button" data-remove-rule>&times;</button></td>
-                              </tr>
-                            {% endfor %}
-                          </tbody>
-                        </table>
-                      </div>
-                      <datalist id="fields_{{ key }}">
-                        {% for f in row.field_meta %}<option value="{{ f.name }}">{{ f.caption }} · {{ f.type }}</option>{% endfor %}
-                      </datalist>
-                      <button class="btn btn-sm btn-outline-secondary mb-3" type="button" data-add-rule="{{ key }}">{{ _('Add rule') }}</button>
-                      <button class="btn btn-sm btn-outline-primary mb-3" type="button" data-generate-code="{{ key }}">{{ _('Generate code from table') }}</button>
-
-                      <label class="form-label d-block">{{ _('RLS handler code') }}</label>
-                      <textarea class="form-control profile-code-editor language-python" name="rls_handler_{{ key }}" data-code-editor="{{ key }}" spellcheck="false">{{ row.handler_code }}</textarea>
-                      <div class="form-text">{{ _('The handler may set result=True/False, allow=True or deny=True. Empty code will be regenerated from the table on save.') }}</div>
-                    </div>
+                    {% if row.class.system_user_source %}
+                    <label class="form-check m-3"><input class="form-check-input" type="checkbox" name="system_user_edit_{{ key }}" {% if access and access.system_user_edit %}checked{% endif %}> {{ _('Edit system user application fields') }}</label>
+                    {% endif %}
+                    {% if access %}{{ class_editor(key, access, row.rules, row.field_meta, row.handler_code) }}{% endif %}
                   </div>
                 </div>
               {% endfor %}
@@ -263,6 +266,9 @@
     </div>
   </form>
 </div>
+<template id="newClassEditorTemplate">
+  {{ class_editor('__new_class__', none, [], [], default_handler_code) }}
+</template>
 <style>
 .profile-loading-overlay{position:fixed;inset:0;z-index:20000;background:rgba(255,255,255,.72);display:none;align-items:center;justify-content:center;backdrop-filter:blur(1px);}
 .profile-loading-box{background:#fff;border:1px solid #dee2e6;border-radius:12px;box-shadow:0 10px 30px rgba(0,0,0,.14);padding:22px 28px;min-width:260px;text-align:center;}
@@ -355,12 +361,36 @@
     document.getElementById('noSelectedClasses')?.classList.toggle('d-none', count > 0);
   }
 
+  function ensureClassEditor(card, key){
+    const collapse = card.querySelector('.accordion-collapse');
+    if(collapse.querySelector('.accordion-body')) return;
+    const editor = document.getElementById('newClassEditorTemplate').content.cloneNode(true);
+    const keyedAttributes = ['id', 'name', 'for', 'list', 'data-remove-class', 'data-rls-table', 'data-add-rule', 'data-generate-code', 'data-code-editor'];
+    keyedAttributes.forEach(attr => {
+      editor.querySelectorAll(`[${attr}]`).forEach(el => {
+        el.setAttribute(attr, el.getAttribute(attr).replace('__new_class__', key));
+      });
+    });
+    const fields = editor.querySelector('datalist');
+    (fieldMetaByKey[key] || []).forEach(field => {
+      const option = document.createElement('option');
+      option.value = field.name;
+      option.textContent = `${field.caption} · ${field.type}`;
+      fields.appendChild(option);
+    });
+    collapse.appendChild(editor);
+    collapse.querySelectorAll('[data-value-type-select]').forEach(sel => syncRuleRow(sel.closest('tr')));
+  }
+
   function setClassSelected(key, selected){
     const cb = document.getElementById(`class_enabled_${key}`);
     const card = document.querySelector(`[data-selected-card="${CSS.escape(key)}"]`);
     const addBtn = document.querySelector(`[data-add-class="${CSS.escape(key)}"]`);
     if(cb) cb.checked = !!selected;
-    if(card) card.classList.toggle('d-none', !selected);
+    if(card){
+      if(selected) ensureClassEditor(card, key);
+      card.classList.toggle('d-none', !selected);
+    }
     if(addBtn){
       addBtn.textContent = selected ? T.selected : T.add;
       addBtn.classList.toggle('btn-outline-secondary', selected);
@@ -799,7 +829,10 @@
     if(manual){ syncManualToHidden(manual.closest('tr')); }
   });
 
-  document.querySelectorAll('[data-manual-values]').forEach(el => el.addEventListener('input', () => syncManualToHidden(el.closest('tr'))));
+  document.addEventListener('input', function(e){
+    const manual = e.target.closest('[data-manual-values]');
+    if(manual) syncManualToHidden(manual.closest('tr'));
+  });
   document.querySelectorAll('[data-value-type-select]').forEach(sel => syncRuleRow(sel.closest('tr')));
 
   const profileForm = document.querySelector('form[method="POST"]');

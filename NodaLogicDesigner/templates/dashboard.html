@@ -44,13 +44,6 @@
                             </button>
                         </form>
 
-                        <a href="{{ url_for('users_manage') }}" class="btn btn-outline-secondary me-2">
-                            <i class="bi bi-people"></i> {{ _('Users') }}
-                        </a>
-
-                        {% if trackers_available is defined and trackers_available %}
-                        <a href="{{ url_for('trackers.page') }}" class="btn btn-outline-primary me-2"><i class="bi bi-geo-alt"></i> {{ 'Trackers' if get_locale() == 'en' else 'Трекеры' }}</a>
-                        {% endif %}
                         {% if solutions_available is defined and solutions_available %}
                         <a href="{{ url_for('solutions_page') }}" class="btn btn-outline-primary me-2">
                             <i class="bi bi-stars"></i> {{ _('Solutions') }}
@@ -81,11 +74,11 @@
                                    target="_blank">
                                     <i class="bi bi-code-square"></i> API
                                 </a>
-                                <a href="{{ url_for('delete_config', uid=config.uid) }}" 
+                                {% if config.user_id == current_user.id %}<a href="{{ url_for('delete_config', uid=config.uid) }}"
                                    class="btn btn-sm btn-outline-danger"
                                    onclick="return confirm('Delete configuration {{ config.name }}?')">
                                     <i class="bi bi-trash"></i> {{ _('Delete') }}
-                                </a>
+                                </a>{% endif %}
                             </div>
                         </div>
                         {% endfor %}
@@ -171,14 +164,14 @@
                         <div class="card-header"><h5 class="mb-0">{{ _('Download configurations') }}</h5></div>
                         <div class="card-body">
                             <p class="text-muted">{{ _('The archive includes configuration settings, dataset records, node storage, server handlers and UserFiles.') }}</p>
-                            {% if configs %}
+                            {% if owned_configs %}
                             <form method="POST" action="{{ url_for('dashboard_config_backup_export') }}" id="backupExportForm">
                                 <div class="d-flex flex-wrap gap-2 mb-3">
                                     <button type="button" class="btn btn-sm btn-outline-secondary" id="backupSelectAll">{{ _('Select all') }}</button>
                                     <button type="button" class="btn btn-sm btn-outline-secondary" id="backupSelectNone">{{ _('Clear selection') }}</button>
                                 </div>
                                 <div class="list-group mb-3">
-                                    {% for config in configs %}
+                                    {% for config in owned_configs %}
                                     <label class="list-group-item d-flex align-items-center gap-2">
                                         <input class="form-check-input backup-config-checkbox" type="checkbox" name="config_uids" value="{{ config.uid }}">
                                         <span>{{ config.name }} <small class="text-muted">({{ config.uid }})</small></span>

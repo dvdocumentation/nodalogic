@@ -5,6 +5,7 @@ from flask import Blueprint, abort, jsonify, render_template, request, send_file
 from flask_login import login_required, current_user
 from flask_babel import _
 from .repository import ModelRepository
+from server_settings import number_setting
 from .model_metadata import suggest_metadata
 from .settings import load_settings, resolve_choice
 from llm_credentials import load_credentials, DEFAULT_MODEL
@@ -86,7 +87,7 @@ def register(app, admin_email):
         repo = ModelRepository()
         if request.method == 'POST':
             # Flask 3.1 supports a route-local override; keep the 2 MiB limit elsewhere.
-            request.max_content_length = int(os.environ.get('NODA_AI_UPLOAD_MAX_BYTES', 12 * 1024**3))
+            request.max_content_length = number_setting("NODA_AI_UPLOAD_MAX_BYTES")
             check_csrf()
             wants_json = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
             try:

@@ -23,12 +23,15 @@ from gevent import Timeout
 remote_ui = None  # Remote UI is not part of the public distribution.
 from sqlitedict import SqliteDict
 from collections import defaultdict
+from server_settings import startup_settings, number_setting, s3_credentials, s3_public_url
+startup_settings()
 import background_jobs as _background_jobs
 import pytz
 import ast
 import inspect
 from pathlib import Path
 import secrets
+from server_settings import client_extensions_enabled, extension_data, extension_metadata, extension_metadata_changed
 import socket
 import threading
 import hashlib
@@ -96,6 +99,7 @@ def _load_server_handlers_ns(config_uid, config):
       2) config.nodes_server_handlers (base64 blob) as fallback
     Returns an empty dict if nothing is available.
     """
+    from system_user_directory import projection_classes
     isolated_globals = {}
 
     # Make server messaging helpers available even in older handler files that
@@ -118,6 +122,7 @@ def _load_server_handlers_ns(config_uid, config):
             'ngenie_data',
             'ngenie_rows',
             'ngenie_ref_view',
+            'current_config_user_data',
         ):
             _helper = getattr(mod, _helper_name, None) if mod is not None else None
             if callable(_helper):
@@ -140,7 +145,7 @@ def _load_server_handlers_ns(config_uid, config):
                 code = f.read()
             compiled = compile(code, fp, "exec")
             exec(compiled, isolated_globals)
-            return isolated_globals
+            return projection_classes(isolated_globals, config)
     except Exception:
         # Keep old behavior: endpoints will fall back to DB blob (or 404)
         pass
@@ -150,12 +155,12 @@ def _load_server_handlers_ns(config_uid, config):
             code = base64.b64decode(config.nodes_server_handlers).decode("utf-8")
             compiled = compile(code, f"<db_handlers:{config_uid}>", "exec")
             exec(compiled, isolated_globals)
-            return isolated_globals
+            return projection_classes(isolated_globals, config)
     except Exception:
         # Keep old behavior: endpoints will handle errors as they did before
         pass
 
-    return isolated_globals
+    return projection_classes(isolated_globals, config)
 
 import base64
 import sqlite3
@@ -236,8 +241,9 @@ if S3_ENDPOINT and S3_BUCKET:
     s3 = boto3.client(
         "s3",
         endpoint_url=S3_ENDPOINT,
-        config=Config(signature_version="s3v4"),
+        config=Config(signature_version="s3v4", s3={"addressing_style": os.environ.get("NODA_S3_ADDRESSING_STYLE", "auto")}),
         region_name=os.environ.get("AWS_REGION", "ru1"),
+        **s3_credentials(),
     )
 
 SCRIPT_TEXT_METHODS = {"NodaScript", "PythonScript"}
@@ -262,11 +268,15 @@ def _s3_key_from_public_url(file_url: str):
     if not parsed.scheme and not parsed.netloc:
         return file_url.lstrip("/")
     endpoint = urlparse(S3_ENDPOINT)
-    if parsed.netloc != endpoint.netloc:
+    path = unquote(parsed.path or "")
+    prefix = endpoint.path.rstrip('/') + '/'
+    if not path.startswith(prefix):
         return ""
-    path = unquote(parsed.path or "").lstrip("/")
+    path = path[len(prefix):]
+    if parsed.netloc == S3_BUCKET + '.' + endpoint.netloc:
+        return path
     bucket_prefix = S3_BUCKET.strip("/") + "/"
-    if path.startswith(bucket_prefix):
+    if parsed.netloc == endpoint.netloc and path.startswith(bucket_prefix):
         return path[len(bucket_prefix):]
     return ""
 
@@ -457,6 +467,11 @@ def api_auth_required(f):
             return jsonify({'error': 'Forbidden'}), 403
 
         effective_user = _effective_request_user(user)
+        if effective_user is None:
+            if request.path.startswith('/api/system/'):
+                effective_user = user
+            else:
+                return jsonify({'error': 'Invalid system user'}), 403
 
         cfg_uid = kwargs.get('config_uid') or kwargs.get('uid')
         if cfg_uid and not user_can_access_config(effective_user, str(cfg_uid)):
@@ -625,6 +640,9 @@ def _system_user_local_id(user_or_login) -> str:
     ``user_N`` values are still accepted by readers for backward compatibility.
     """
     if hasattr(user_or_login, 'email'):
+        canonical = str(getattr(user_or_login, 'system_node_id', '') or '').strip()
+        if canonical:
+            return canonical
         login = str(getattr(user_or_login, 'email', '') or '').strip()
         if login:
             return login.casefold()
@@ -645,6 +663,55 @@ def _system_user_local_id(user_or_login) -> str:
 
 def _system_user_full_id(system_config_uid: str, user_or_login) -> str:
     return f"{system_config_uid}${RESERVED_USER_CLASS_NAME}${_system_user_local_id(user_or_login)}"
+
+
+def _ensure_system_user_identity(user_obj):
+    """Keep the canonical system ID stable across email edits and account reuse."""
+    from models import SystemUserIdentityReservation
+    if user_obj.system_identity_uid and user_obj.system_node_id:
+        return
+    if not user_obj.system_identity_uid:
+        user_obj.system_identity_uid = str(uuid.uuid4())
+    owner_id = _system_owner_id_for_user(user_obj)
+    base = _system_user_local_id(user_obj)
+    candidate = base
+    existing = db.session.execute(select(SystemUserIdentityReservation).where(
+        SystemUserIdentityReservation.owner_user_id == owner_id,
+        SystemUserIdentityReservation.local_id == candidate,
+    )).scalar_one_or_none()
+    if existing is not None and existing.identity_uid != user_obj.system_identity_uid:
+        candidate = f"{base}~{user_obj.system_identity_uid}"
+        existing = None
+    user_obj.system_node_id = candidate
+    if existing is None:
+        db.session.add(SystemUserIdentityReservation(
+            owner_user_id=owner_id, local_id=candidate, identity_uid=user_obj.system_identity_uid,
+        ))
+
+
+def _system_user_sql_by_identifier(owner_id, identifier, *, allow_login=True):
+    raw = str(identifier or '').strip()
+    if not raw:
+        return None
+    parts = raw.split('$')
+    if len(parts) == 3:
+        if parts[0] != _system_config_uid_for_owner(owner_id) or parts[1] != RESERVED_USER_CLASS_NAME:
+            return None
+        raw = parts[2]
+        allow_login = False
+    elif len(parts) != 1:
+        return None
+    query = _owner_scope_users_query(owner_id)
+    actor = db.session.execute(query.where(User.system_node_id == raw)).scalar_one_or_none()
+    if actor is not None:
+        return actor
+    if raw.startswith('user_') and raw[5:].isdigit():
+        return db.session.execute(query.where(User.id == int(raw[5:]))).scalar_one_or_none()
+    if raw.isdigit():
+        return db.session.execute(query.where(User.id == int(raw))).scalar_one_or_none()
+    if not allow_login:
+        query = query.where(sa.or_(User.system_node_id == '', User.system_node_id.is_(None)))
+    return db.session.execute(query.where(sa.func.lower(User.email) == raw.casefold())).scalar_one_or_none()
 
 
 
@@ -826,6 +893,7 @@ def _cleanup_reserved_user_classes_from_business_configs(owner_id=None):
     try:
         q = select(ConfigClass).join(Configuration, ConfigClass.config_id == Configuration.id).where(
             ConfigClass.name == RESERVED_USER_CLASS_NAME,
+            ConfigClass.system_user_source.is_not(True),
             sa.or_(Configuration.is_system == False, Configuration.is_system.is_(None)),
         )
         if owner_id is not None:
@@ -865,6 +933,7 @@ def _system_user_node_payload_from_user(user_obj, system_config_uid: str, owner_
         'offer_pin': bool(getattr(user_obj, 'offer_pin', False)),
         'is_system_owner': bool(is_owner),
         'full_access': bool(is_owner),
+        'full_data_access': bool(getattr(user_obj, 'full_data_access', False)),
         # Offline Android login needs a local verifier. This field is intentionally
         # inside hidden _System/_User nodes and is not rendered as a normal password field.
         'password_hash': str(getattr(user_obj, 'password', '') or ''),
@@ -889,6 +958,11 @@ def _sync_system_users_for_owner(owner_id, system_config=None):
         os.makedirs('node_storage', exist_ok=True)
         db_path = os.path.join('node_storage', f"{RESERVED_USER_CLASS_NAME}_{system_config.uid}.sqlite")
         users = db.session.execute(_owner_scope_users_query(owner_id).order_by(User.email)).scalars().all()
+        missing_identity = [u for u in users if not u.system_identity_uid or not u.system_node_id]
+        for u in missing_identity:
+            _ensure_system_user_identity(u)
+        if missing_identity:
+            db.session.commit()
         android_required = _android_auth_required_for_owner(owner_id)
         wanted = set()
         with SqliteDict(db_path, autocommit=True) as st:
@@ -992,61 +1066,69 @@ def _read_system_user_node(owner_id, user_or_local_id):
 
 
 
-def _system_user_sql_from_header(auth_user=None):
-    """Return the selected business user inside the transport user's owner scope.
+def _system_user_header_values():
+    if not has_request_context():
+        return '', ''
+    return (
+        (request.headers.get('X-System-User-Id') or request.headers.get('X-Noda-System-User')
+         or request.headers.get('X-Noda-System-User-Id') or '').strip(),
+        (request.headers.get('X-System-User-Login') or '').strip(),
+    )
 
-    ``X-System-User-Id`` is the hidden _User UID whose local id is the login.
-    ``X-System-User-Login`` remains an explicit fallback for old clients and
-    cross-installation calls. Legacy ``user_N`` UIDs are still readable.
-    """
+
+def _system_session_claims(transport, actor):
+    return {
+        'transport': transport.id,
+        'actor': actor.id,
+        'identity': actor.system_identity_uid,
+        'password_version': hashlib.sha256(str(actor.password or '').encode()).hexdigest(),
+    }
+
+
+def _system_session_serializer():
+    from itsdangerous import URLSafeTimedSerializer
+    return URLSafeTimedSerializer(current_app.secret_key, salt='nodalogic-android-system-user')
+
+
+def _valid_system_session(transport, actor):
+    token = request.headers.get('X-System-User-Session', '')
+    if not token:
+        return False
+    try:
+        return (_system_session_serializer().loads(token, max_age=30 * 24 * 3600)
+                == _system_session_claims(transport, actor)
+                and _android_login_enabled_for_user(actor, _system_owner_id_for_user(transport)))
+    except Exception:
+        return False
+
+
+def _system_user_sql_from_header(auth_user=None):
+    """Resolve the actual business user without treating an invalid ID as the owner."""
     auth_user = auth_user or getattr(g, 'auth_user', None) or getattr(g, 'api_user', None)
     if not auth_user:
         return None
-    try:
-        header_value = (
-            request.headers.get('X-System-User-Id')
-            or request.headers.get('X-Noda-System-User')
-            or request.headers.get('X-Noda-System-User-Id')
-            or ''
-        ).strip()
-        login_value = (request.headers.get('X-System-User-Login') or '').strip().lower()
-    except Exception:
-        header_value = ''
-        login_value = ''
-
+    header_value, login_value = _system_user_header_values()
     owner_id = _system_owner_id_for_user(auth_user)
     selected = None
     if header_value:
-        data = _read_system_user_node(owner_id, header_value)
-        user_id = data.get('user_id') if isinstance(data, dict) else None
-        if user_id:
-            try:
-                selected = db.session.get(User, int(user_id))
-            except Exception:
-                selected = None
-        if selected and not _user_in_owner_scope(selected, owner_id):
-            selected = None
-
-    # Prefer the explicit login when it disagrees with the identifier mapping.
-    # This also keeps old user_N clients compatible with login-keyed identities.
-    if login_value and (selected is None or str(getattr(selected, 'email', '') or '').strip().lower() != login_value):
-        try:
-            by_login = db.session.execute(
-                select(User).where(sa.func.lower(User.email) == login_value)
-            ).scalar_one_or_none()
-        except Exception:
-            by_login = None
-        if by_login and _user_in_owner_scope(by_login, owner_id):
-            selected = by_login
-
-    return selected
+        selected = _system_user_sql_by_identifier(owner_id, header_value)
+        # Cross-installation references may be resolved by explicitly supplied login.
+        parts = header_value.split('$')
+        if selected is None and len(parts) == 3 and parts[0] != _system_config_uid_for_owner(owner_id) and login_value:
+            selected = _system_user_sql_by_identifier(owner_id, login_value)
+    elif login_value:
+        selected = _system_user_sql_by_identifier(owner_id, login_value)
+    if selected and (auth_user.parent_user_id is None or selected.id == auth_user.id or _valid_system_session(auth_user, selected)):
+        return selected
+    return None
 
 
 def _effective_request_user(auth_user=None):
-    """Transport auth user verifies API access; selected _System/_User is used for business permissions."""
+    """The selected business account supplies data permissions; the transport authenticates."""
     auth_user = auth_user or getattr(g, 'auth_user', None) or getattr(g, 'api_user', None)
-    selected = _system_user_sql_from_header(auth_user)
-    return selected or auth_user
+    if any(_system_user_header_values()):
+        return _system_user_sql_from_header(auth_user)
+    return auth_user
 
 
 def _resolve_request_system_user_payload(auth_user=None):
@@ -1065,18 +1147,12 @@ def _resolve_request_system_user_payload(auth_user=None):
         return {"_id": "", "_class": RESERVED_USER_CLASS_NAME, "_data": {}}
 
     owner_id = _system_owner_id_for_user(actor)
-    data = _read_system_user_node(owner_id, _system_user_local_id(actor))
-    if data:
-        full_id = data.get('_id') or _system_user_full_id(
-            _system_config_uid_for_owner(owner_id), actor
-        )
-        return {
-            "_id": full_id,
-            "_class": RESERVED_USER_CLASS_NAME,
-            "_data": data,
-            **data,
-        }
-    return {"_id": "", "_class": RESERVED_USER_CLASS_NAME, "_data": {}}
+    if not actor.system_identity_uid or not actor.system_node_id:
+        _ensure_system_user_identity(actor)
+        db.session.commit()
+    data = _system_user_node_payload_from_user(actor, _system_config_uid_for_owner(owner_id), owner_id)['_data']
+    return {"_id": data['_id'], "_class": RESERVED_USER_CLASS_NAME, "_data": data, **data}
+
 
 def _resolve_request_user_optional():
     """Best-effort auth identity resolver for endpoints where auth is optional."""
@@ -1354,6 +1430,7 @@ def _class_payload_for_config(c):
         'include_in_contract': bool(getattr(c, 'include_in_contract', False)),
         'indexes': getattr(c, 'indexes_json', None) or [],
         'class_type': c.class_type,
+        "system_user_source": bool(getattr(c, "system_user_source", False)),
         'projection_type': getattr(c, 'projection_type', '') or '',
         'projection_kanban_columns': getattr(c, 'projection_kanban_columns', '') or '',
         'print_template_type': getattr(c, 'print_template_type', '') or 'html_jinja',
@@ -1400,6 +1477,7 @@ def _android_access_policy_for_user(user_obj, owner_id=None):
     """Offline Android policy and tenant-scoped configs available to this user."""
     empty = {
         'full_access': False,
+        'full_data_access': False,
         'allowed_configs': [],
         'available_configs': [],
         'has_profiles': False,
@@ -1419,26 +1497,28 @@ def _android_access_policy_for_user(user_obj, owner_id=None):
         is_owner = user_id == owner_id
 
     configs_by_id = {}
+    descriptor_fields = sa.orm.load_only(Configuration.id, Configuration.uid, Configuration.name,
+                                         Configuration.version, Configuration.vendor, Configuration.is_system)
     try:
         if is_owner:
             scope_user_ids = select(User.id).where(
                 sa.or_(User.id == int(owner_id), User.parent_user_id == int(owner_id))
             )
             rows = db.session.execute(
-                select(Configuration).where(
+                select(Configuration).options(descriptor_fields).where(
                     Configuration.user_id.in_(scope_user_ids),
                     sa.or_(Configuration.is_system == False, Configuration.is_system.is_(None)),
                 )
             ).scalars().all()
         else:
             rows = db.session.execute(
-                select(Configuration).where(
+                select(Configuration).options(descriptor_fields).where(
                     Configuration.user_id == int(user_id),
                     sa.or_(Configuration.is_system == False, Configuration.is_system.is_(None)),
                 )
             ).scalars().all()
             rows += db.session.execute(
-                select(Configuration).join(
+                select(Configuration).options(descriptor_fields).join(
                     UserConfigAccess, UserConfigAccess.config_id == Configuration.id
                 ).where(
                     UserConfigAccess.user_id == int(user_id),
@@ -1451,7 +1531,8 @@ def _android_access_policy_for_user(user_obj, owner_id=None):
     except Exception:
         pass
 
-    profile_rows = _assigned_profile_rows(user_obj, None, None)
+    full_data_access = bool(getattr(user_obj, 'full_data_access', False))
+    profile_rows = [] if is_owner or full_data_access else _assigned_profile_rows(user_obj, None, None)
     try:
         for row in profile_rows:
             cfg = getattr(row, 'config', None) or db.session.get(Configuration, int(getattr(row, 'config_id', 0) or 0))
@@ -1462,7 +1543,7 @@ def _android_access_policy_for_user(user_obj, owner_id=None):
 
     def _descriptor(cfg):
         try:
-            cfg_url = url_for('get_config', uid=str(cfg.uid), _external=True)
+            cfg_url = _api_external_url('get_config', uid=str(cfg.uid))
         except Exception:
             base = str(PUBLIC_API_BASE_URL or '').rstrip('/')
             cfg_url = f"{base}/api/config/{cfg.uid}" if base else ''
@@ -1484,7 +1565,19 @@ def _android_access_policy_for_user(user_obj, owner_id=None):
     if is_owner:
         return {
             'full_access': True,
+            'full_data_access': full_data_access,
             'allowed_configs': ['*'],
+            'available_configs': available_configs,
+            'has_profiles': False,
+            'allowed_classes': ['*'],
+            'rls': [],
+        }
+
+    if full_data_access:
+        return {
+            'full_access': False,
+            'full_data_access': True,
+            'allowed_configs': sorted(set(allowed_configs)),
             'available_configs': available_configs,
             'has_profiles': False,
             'allowed_classes': ['*'],
@@ -1521,15 +1614,17 @@ def _android_access_policy_for_user(user_obj, owner_id=None):
                     'mode': str(getattr(row, 'rls_mode', '') or 'allow'),
                     'rules': getattr(row, 'rls_rules_json', None) or [],
                     'has_handler': bool(str(getattr(row, 'rls_handler_code', '') or '').strip()),
+                    'handler_revision': hashlib.sha256(str(getattr(row, 'rls_handler_code', '') or '').encode('utf-8')).hexdigest(),
                 })
 
     return {
         'full_access': False,
+        'full_data_access': False,
         'allowed_configs': sorted(set(allowed_configs)),
         'available_configs': available_configs,
         'has_profiles': has_profiles,
         'allowed_classes': sorted(set(allowed_classes)),
-        'rls': rls_rows,
+        'rls': sorted(rls_rows, key=lambda row: (row['class_id'], row['profile_uid'])),
     }
 
 
@@ -1583,6 +1678,9 @@ def user_can_access_class(user, config_uid: str, class_name: str) -> bool:
     if not user_can_access_config(user, uid):
         cache[key] = False
         return False
+    if bool(getattr(user, 'full_data_access', False)):
+        cache[key] = True
+        return True
 
     all_profile_rows = _assigned_profile_rows(user, None, None)
     if not all_profile_rows:
@@ -1818,7 +1916,7 @@ def user_can_access_node(user, config_uid: str, class_name: str, node_id: str, d
     cache = _acl_request_cache()
 
     cfg = _cached_config_by_uid(uid)
-    if not cfg or _user_is_config_scope_owner(user, cfg):
+    if not cfg or _user_is_config_scope_owner(user, cfg) or (not bool(getattr(cfg, "is_system", False)) and bool(getattr(user, 'full_data_access', False))):
         return True
 
     rows_key = ('visible_rls_rows', user_id, getattr(cfg, 'id', None), class_name)
@@ -1861,7 +1959,7 @@ def filter_nodes_for_authorized_user(user, config_uid: str, class_name: str, res
     if not user or not user_can_access_class(user, config_uid, class_name):
         return {}
     cfg = _cached_config_by_uid(str(config_uid))
-    if cfg and _user_is_config_scope_owner(user, cfg):
+    if cfg and (_user_is_config_scope_owner(user, cfg) or (not bool(getattr(cfg, "is_system", False)) and bool(getattr(user, 'full_data_access', False)))):
         return result
 
     # No RLS rows means the whole result can be returned without a per-node loop.
@@ -1917,7 +2015,8 @@ def _accept_rejected_response(exc):
     }), status_code
 print("FLASK APP ID:", id(app))
 print("DB ID:", id(db))
-from editor_routes import init_editor_ui, get_default_server_handlers
+from editor_routes import (init_editor_ui, get_default_server_handlers, _contract_value_page,
+                           _build_rls_handler_from_rules, _parse_class_fields_meta_for_profile_editor)
 babel = init_editor_ui(app)
 
 
@@ -3412,6 +3511,11 @@ def api_auth_required(f):
         # Transport account authenticates the request; the selected _System/_User
         # controls business permissions, but only inside that account's tenant.
         effective_user = _effective_request_user(transport_user)
+        if effective_user is None:
+            if request.path.startswith('/api/system/'):
+                effective_user = transport_user
+            else:
+                return jsonify({'error': 'Invalid system user'}), 403
         cfg_uid = kwargs.get("config_uid") or kwargs.get("uid")
         if cfg_uid and not user_can_access_config(effective_user, str(cfg_uid)):
             return jsonify({"error": "Forbidden"}), 403
@@ -3482,7 +3586,7 @@ def get_upload_url():
         ExpiresIn=600,  # 10 РјРёРЅСѓС‚
     )
 
-    public_url = f"{S3_ENDPOINT}/{S3_BUCKET}/{object_key}"
+    public_url = s3_public_url(S3_ENDPOINT, S3_BUCKET, object_key)
 
     return jsonify({
         "upload_url": url,
@@ -3508,6 +3612,13 @@ def api_raw_node_post(node_id):
     obj = db.session.execute(
         select(RawNode).where(RawNode.node_id == str(node_id))
     ).scalar_one_or_none()
+
+    if not client_extensions_enabled():
+        old_payload = obj.payload_json if obj is not None else {}
+        if (extension_data(payload).get('_extension_managed') in (True, 1, '1', 'true', 'True')
+                or extension_data(old_payload).get('_extension_managed') in (True, 1, '1', 'true', 'True')
+                or extension_metadata_changed(payload, old_payload)):
+            return jsonify({'error': 'Client extensions are disabled on this server'}), 403
 
     now = datetime.now(timezone.utc)
     api_user = getattr(g, 'api_user', None)
@@ -3571,6 +3682,8 @@ def api_client_extensions_sync():
     # is the same account which owns the web client data.  A selected _System
     # user may still affect normal business-node permissions, but must not split
     # one account's personal extension workspace into separate islands.
+    if not client_extensions_enabled():
+        return jsonify({'ok': False, 'error': 'Client extensions are disabled on this server'}), 403
     api_user = getattr(g, 'auth_user', None) or getattr(g, 'api_user', None)
     user_id = int(getattr(api_user, 'id', 0) or 0)
     if not user_id:
@@ -3745,6 +3858,10 @@ def api_raw_node_get(node_id):
     if obj is None:
         return jsonify({'ok': False, 'error': 'not_found'}), 404
 
+    if (not client_extensions_enabled()
+            and extension_data(obj.payload_json).get('_extension_managed') in (True, 1, '1', 'true', 'True')):
+        return jsonify({'ok': False, 'error': 'Client extensions are disabled on this server'}), 403
+
     # Keep this endpoint link-addressable for mobile clients and raw-node
     # download URLs. Authentication is still required by @api_auth_required,
     # but possession of the raw-node URL is enough after Basic/API auth.
@@ -3755,6 +3872,18 @@ def api_raw_node_get(node_id):
 
 def _normalized_base_url(value: str) -> str:
     return str(value or '').strip().rstrip('/')
+
+
+def _api_external_url(endpoint, **values):
+    """Use the public HTTPS scheme for the configured host, retaining local LAN URLs."""
+    url = url_for(endpoint, _external=True, **values)
+    actual = urlparse(url)
+    public = urlparse(PUBLIC_API_BASE_URL)
+    if public.scheme == 'https' and actual.hostname and actual.hostname == public.hostname:
+        return actual._replace(scheme='https').geturl()
+    if request.remote_addr in ('127.0.0.1', '::1') and request.headers.get('X-Forwarded-Proto') == 'https':
+        return actual._replace(scheme='https').geturl()
+    return url
 
 
 def _current_public_base_url() -> str:
@@ -4096,9 +4225,9 @@ def api_system_users():
 
     return jsonify({
         'system_config_uid': cfg.uid,
-        'system_config_url': url_for('api_system_config', _external=True),
-        'system_users_url': url_for('api_system_users', _external=True),
-        'system_login_url': url_for('api_system_login', _external=True),
+        'system_config_url': _api_external_url('api_system_config'),
+        'system_users_url': _api_external_url('api_system_users'),
+        'system_login_url': _api_external_url('api_system_login'),
         'class_name': RESERVED_USER_CLASS_NAME,
         'android_auth_required': bool(android_auth_required),
         'users': users_out,
@@ -4119,30 +4248,10 @@ def api_system_login():
     payload = request.get_json(silent=True) or {}
     identifier = str(payload.get('user') or payload.get('uid') or payload.get('id') or payload.get('local_id') or payload.get('login') or '').strip()
     password = str(payload.get('password') or '')
-    data = _read_system_user_node(owner_id, identifier) if identifier else None
-    if not isinstance(data, dict) and identifier:
-        # Fallback by login/email.
-        db_path = os.path.join('node_storage', f"{RESERVED_USER_CLASS_NAME}_{cfg.uid}.sqlite")
-        try:
-            with SqliteDict(db_path, autocommit=False) as st:
-                for key in st.keys():
-                    candidate_payload = st.get(key) or {}
-                    candidate_data = candidate_payload.get('_data') if isinstance(candidate_payload, dict) else {}
-                    if not isinstance(candidate_data, dict):
-                        continue
-                    if identifier.lower() in {str(candidate_data.get('login') or '').lower(), str(candidate_data.get('email') or '').lower()}:
-                        data = candidate_data
-                        break
-        except Exception:
-            data = None
-    if not isinstance(data, dict):
+    sql_user = _system_user_sql_by_identifier(owner_id, identifier)
+    if not sql_user:
         return jsonify({'authenticated': False, 'error': 'User not found'}), 404
-    try:
-        sql_user = db.session.get(User, int(data.get('user_id') or 0))
-    except Exception:
-        sql_user = None
-    if not sql_user or not _user_in_owner_scope(sql_user, owner_id):
-        return jsonify({'authenticated': False, 'error': 'Forbidden'}), 403
+    data = _system_user_node_payload_from_user(sql_user, cfg.uid, owner_id=owner_id)['_data']
     android_required = _android_auth_required_for_owner(owner_id)
     if not _android_login_enabled_for_user(sql_user, owner_id, android_required):
         return jsonify({'authenticated': False, 'error': 'Android authorization is disabled for this user'}), 403
@@ -4158,6 +4267,7 @@ def api_system_login():
             pass
     return jsonify({
         'authenticated': bool(ok),
+        'system_user_session': _system_session_serializer().dumps(_system_session_claims(transport_user, sql_user)) if ok else '',
         'user': {
             'uid': data.get('_id') or _system_user_full_id(cfg.uid, sql_user),
             'local_id': _system_user_local_id(sql_user),
@@ -4228,10 +4338,12 @@ def get_config(uid):
     
     local_time = config.last_modified.astimezone(g.user_timezone)
 
-    base_url = url_for('get_config', uid=config.uid, _external=True)
+    base_url = _api_external_url('get_config', uid=config.uid)
     system_cfg = _ensure_system_config_for_owner(_system_owner_id_for_user(request_user), sync_users=True) if request_user else None
+    from system_user_directory import source_for, mobile_snapshot
+    directory_source = source_for(uid) if not config.is_system else None
     
-    return json.dumps({
+    payload = {
         'name': config.name,
         'server_name': config.server_name,
         'uid': config.uid,
@@ -4257,10 +4369,12 @@ def get_config(uid):
             request_user, owner_id=_system_owner_id_for_user(request_user)
         ),
         'is_system': bool(getattr(config, 'is_system', False)),
+        'android_auth_required': _android_auth_required_for_owner(_system_owner_id_for_user(request_user)),
         'system_config_uid': getattr(system_cfg, 'uid', '') if system_cfg else '',
-        'system_config_url': url_for('api_system_config', _external=True) if request_user else '',
-        'system_users_url': url_for('api_system_users', _external=True) if request_user else '',
-        'system_login_url': url_for('api_system_login', _external=True) if request_user else '',
+        'system_config_url': _api_external_url('api_system_config') if request_user else '',
+        'system_users_url': _api_external_url('api_system_users') if request_user else '',
+        'system_login_url': _api_external_url('api_system_login') if request_user else '',
+        **({'system_user_directory': mobile_snapshot(directory_source, request_user)} if directory_source and request.args.get('revision_only') != '1' else {}),
         'classes': [
             {
                 'name': c.name,
@@ -4320,6 +4434,7 @@ def get_config(uid):
                 'include_in_contract': bool(getattr(c, 'include_in_contract', False)),
                 'indexes': getattr(c, 'indexes_json', None) or [],
                 'class_type': c.class_type,
+                "system_user_source": bool(getattr(c, "system_user_source", False)),
                 'projection_type': getattr(c, 'projection_type', '') or '',
                 'projection_kanban_columns': getattr(c, 'projection_kanban_columns', '') or '',
                 'print_template_type': getattr(c, 'print_template_type', '') or 'html_jinja',
@@ -4430,7 +4545,26 @@ def get_config(uid):
             }
             for t in (getattr(config, 'config_timers', None) or [])
         ]
-    }, ensure_ascii=False, indent=4)
+    }
+    if not client_extensions_enabled():
+        for definition in payload.get('classes', []) + payload.get('sections', []):
+            definition['allow_client_extensions'] = False
+    # A revision covers the exported definitions and effective access, but not
+    # mutable employee data, dataset counts, or display-time timezone changes.
+    revision_payload = {key: value for key, value in payload.items()
+                        if key not in ('last_modified', 'system_user_directory')}
+    revision_payload['datasets'] = [
+        {key: value for key, value in dataset.items() if key != 'item_count'}
+        for dataset in payload['datasets']
+    ]
+    revision = hashlib.sha256(json.dumps(
+        revision_payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+    ).encode('utf-8')).hexdigest()
+    if request.args.get('revision_only') == '1':
+        return jsonify(uid=config.uid, name=config.name, is_system=bool(config.is_system),
+                       _android_revision=revision)
+    payload['_android_revision'] = revision
+    return json.dumps(payload, ensure_ascii=False, indent=4)
 
 
 import re
@@ -4464,10 +4598,15 @@ def _build_runtime_parsed_config(config: Configuration) -> dict:
                 })
             classes[getattr(c, "name", "")] = {
                 "events": events,
+                "system_user_source": bool(getattr(c, "system_user_source", False)),
                 "display_name": getattr(c, "display_name", "") or getattr(c, "name", ""),
                 "indexes": getattr(c, "indexes_json", None) or [],
                 "section": getattr(c, "section", "") or "",
+                "allow_client_extensions": getattr(c, "allow_client_extensions", True) is not False,
             }
+            if c.system_user_source:
+                from system_user_directory import projection_node_class
+                classes[c.name]['node_class'] = projection_node_class(config.uid)
     except Exception:
         pass
     try:
@@ -4479,6 +4618,24 @@ def _build_runtime_parsed_config(config: Configuration) -> dict:
         "profile_templates": getattr(config, 'profile_templates', None) or [],
         "compute_engines": engine_settings,
     }
+
+
+def _api_class_allows_extensions(runtime_parsed, class_name):
+    cls = (runtime_parsed.get('classes') or {}).get(class_name) or {}
+    return client_extensions_enabled() and cls.get('allow_client_extensions', True) is not False
+
+
+def _api_extension_batch_allowed(runtime_parsed, class_name, node_class, config_uid, data):
+    if _api_class_allows_extensions(runtime_parsed, class_name):
+        return True
+    for item in data if isinstance(data, list) else [data]:
+        if not extension_metadata(item):
+            continue
+        raw_id = item.get('_id') or extension_data(item).get('_id')
+        node = node_class.get(extract_internal_id(raw_id), config_uid) if raw_id else None
+        if extension_metadata_changed(item, node.get_data() if node else {}):
+            return False
+    return True
 
 
 def _compact_clean(value):
@@ -4573,6 +4730,8 @@ def _export_class_json(class_obj: ConfigClass) -> dict:
         data['include_in_contract'] = True
     if getattr(class_obj, 'indexes_json', None):
         data['indexes'] = class_obj.indexes_json
+    if bool(getattr(class_obj, 'system_user_source', False)):
+        data['system_user_source'] = True
     if (getattr(class_obj, 'class_type', '') or '').strip():
         data['class_type'] = class_obj.class_type
     if (getattr(class_obj, 'projection_type', '') or '').strip():
@@ -4775,6 +4934,7 @@ def _upsert_config_class_from_json(config: Configuration, class_json: dict, *, p
 
     bool_fields = {
         'has_storage': ('has_storage', 'hasStorage'),
+        'system_user_source': ('system_user_source',),
         'hidden': ('hidden',),
         'use_standard_commands': ('use_standard_commands', 'useStandardCommands'),
         'migration_register_command': ('migration_register_command', 'migrationRegisterCommand'),
@@ -4792,6 +4952,15 @@ def _upsert_config_class_from_json(config: Configuration, class_json: dict, *, p
         value = _first_present(class_json, *keys, default=None)
         if value is not None and hasattr(cls, attr):
             setattr(cls, attr, _json_bool(value, getattr(cls, attr, False)))
+    if cls.system_user_source:
+        if class_name != '_User' or config.is_system:
+            raise ValueError('The system user source must be named _User in a business configuration')
+        cls.class_type = 'data_node'
+        cls.has_storage = True
+        cls.allow_client_extensions = False
+        cls.include_in_contract = False
+        from system_user_directory import validate_schema
+        validate_schema(cls.data_structure)
 
     indexes = _first_present(class_json, 'indexes', 'indexes_json', 'indexesJson', default=None)
     if indexes is not None and hasattr(cls, 'indexes_json'):
@@ -4967,20 +5136,118 @@ def get_config_class_api(config_uid, class_name):
     if not cls:
         return jsonify({'error': 'Class not found'}), 404
 
-    return jsonify({'ok': True, 'config_uid': config.uid, 'class': _export_class_json(cls)})
+    class_json = _export_class_json(cls)
+    if not client_extensions_enabled():
+        class_json['allow_client_extensions'] = False
+    return jsonify({'ok': True, 'config_uid': config.uid, 'class': class_json})
 
 
 
 # Contract services and routes are registered with the existing runtime helpers.
 import contracts as _contracts_module
+
+
+def _generate_registration_handler(rules):
+    return _build_rls_handler_from_rules(rules, registration=True)
+
+
+_REGISTRATION_HELPERS = {'_rls_get': _rls_get, '_rls_list': _rls_list, '_rls_norm': _rls_normalize_scalar}
+
+
+def _run_contract_registration(code, cfg, cls, node, data):
+    return _server_exchange.run_registration_handler(code, cfg, cls, node, data, _eval_rls_rules, _REGISTRATION_HELPERS)
+
+
 globals().update(_contracts_module.register(app, api_auth_required, login_required, {
     'PUBLIC_API_BASE_URL': PUBLIC_API_BASE_URL,
     'check_api_auth': check_api_auth,
     'user_can_access_config': user_can_access_config,
+    'user_can_access_class': user_can_access_class,
+    'user_can_access_node': user_can_access_node,
+    '_api_external_url': _api_external_url,
     '_build_runtime_parsed_config': _build_runtime_parsed_config,
     '_load_server_handlers_ns': _load_server_handlers_ns,
     '_runtime_system_user_payload_for_request': _runtime_system_user_payload_for_request,
+    '_eval_rls_rules': _eval_rls_rules,
+    '_generate_registration_handler': _generate_registration_handler,
+    '_run_contract_registration': _run_contract_registration,
 }))
+
+import contract_subscriptions as _contract_subscriptions
+_contract_subscriptions.register(app, login_required)
+
+import server_exchange as _server_exchange
+from contextlib import contextmanager as _exchange_contextmanager
+
+
+def _can_administer_server_exchange():
+    email = str(getattr(current_user, 'email', '') or '').strip().casefold()
+    return bool(ADMIN_LOGIN.strip() and email == ADMIN_LOGIN.strip().casefold())
+
+
+@_exchange_contextmanager
+def _exchange_node_class(config_uid, class_name):
+    config = db.session.execute(select(Configuration).where(Configuration.uid == config_uid)).scalar_one_or_none()
+    if config is None or config.is_system or class_name == RESERVED_USER_CLASS_NAME:
+        raise _server_exchange.ExchangeError('Конфигурация недоступна для серверного обмена.')
+    declaration = next((cls for cls in config.classes if cls.name == class_name
+                        and (cls.has_storage or cls.class_type == 'data_node')), None)
+    if declaration is None:
+        raise _server_exchange.ExchangeError('Укажите класс с хранилищем в этой конфигурации.')
+    runtime = _build_runtime_parsed_config(config)
+    system_user = {'_id': '', '_class': RESERVED_USER_CLASS_NAME, '_data': {}}
+    tokens = _nodes_mod.set_runtime_context(config_uid, runtime, system_user=system_user)
+    try:
+        namespace = _load_server_handlers_ns(config_uid, config) or {}
+        node_class = namespace.get(class_name) or _nodes_mod._resolve_node_class(runtime, class_name)
+        if not isinstance(node_class, type) or not issubclass(node_class, _nodes_mod.Node) or node_class.__name__ != class_name:
+            raise _server_exchange.ExchangeError('Серверный класс не загружен. Сохраните серверные обработчики конфигурации.')
+        yield node_class
+    finally:
+        _nodes_mod.reset_runtime_context(tokens)
+
+
+def _exchange_class_catalog():
+    rows = db.session.execute(
+        select(Configuration.uid, Configuration.name, ConfigClass)
+        .join(ConfigClass, ConfigClass.config_id == Configuration.id)
+        .where(Configuration.is_system.is_not(True), ConfigClass.name != RESERVED_USER_CLASS_NAME,
+               sa.or_(ConfigClass.has_storage.is_(True), ConfigClass.class_type == 'data_node'))
+        .order_by(Configuration.name, ConfigClass.display_name, ConfigClass.name)
+    ).all()
+    catalog = {}
+    for uid, name, declaration in rows:
+        class_name = declaration.name or ''
+        if not uid or not _server_exchange.ID_PATTERN.fullmatch(uid) or not _server_exchange.CLASS_PATTERN.fullmatch(class_name):
+            continue
+        cfg = catalog.setdefault(uid, dict(uid=uid, name=name or uid, classes=[]))
+        cfg['classes'].append(dict(name=class_name, label=declaration.display_name or class_name,
+                                   fields=_parse_class_fields_meta_for_profile_editor(declaration)))
+    return list(catalog.values())
+
+
+def _exchange_value_options(args):
+    cfg_uid = (args.get('config_uid') or '').strip()
+    class_name = (args.get('class_name') or '').strip()
+    if not _server_exchange.ID_PATTERN.fullmatch(cfg_uid) or not _server_exchange.CLASS_PATTERN.fullmatch(class_name):
+        abort(404)
+    cls = db.session.execute(select(ConfigClass).join(Configuration).where(
+        Configuration.uid == cfg_uid, Configuration.is_system.is_not(True), ConfigClass.name == class_name,
+        ConfigClass.name != RESERVED_USER_CLASS_NAME,
+        sa.or_(ConfigClass.has_storage.is_(True), ConfigClass.class_type == 'data_node'),
+    )).scalar_one_or_none()
+    if cls is None:
+        abort(404)
+    page = _contract_value_page(cfg_uid, cls, args)
+    # The selector needs labels and IDs only, including for previously selected values.
+    page['items'] = [{'uid': row['uid'], 'text': row['_view']} for row in page['items']]
+    return page
+
+
+_server_exchange.register(app, login_required, is_admin=_can_administer_server_exchange,
+                          resolve=_exchange_node_class, evaluate=_eval_rls_rules, catalog=_exchange_class_catalog,
+                          helpers=_REGISTRATION_HELPERS, options=_exchange_value_options, generate=_generate_registration_handler,
+                          contract_specs=_contracts_module.registration_specs, contract_payload=_contracts_module.registered_payload)
 
 
 
@@ -5128,6 +5395,16 @@ def _record_solution_runtime_exception(config_uid, exc, *, source='runtime', cla
         pass
 
 
+@app.route('/api/config/<config_uid>/system_user_directory', methods=['GET'])
+@api_auth_required
+def api_system_user_directory(config_uid):
+    from system_user_directory import source_for, mobile_snapshot, can_select
+    directory = source_for(config_uid)
+    if not directory or not can_select(directory, getattr(g, 'api_user', None)):
+        return _forbidden_response()
+    return jsonify(mobile_snapshot(directory, getattr(g, 'api_user', None)))
+
+
 @app.route('/api/config/<config_uid>/node/<class_name>/<node_id>/<method_name>', methods=['POST'])
 @api_auth_required
 def execute_node_method(config_uid, class_name, node_id, method_name):
@@ -5138,6 +5415,15 @@ def execute_node_method(config_uid, class_name, node_id, method_name):
     
     if not config:
         abort(404)
+    from system_user_directory import source_for, save_node as directory_save
+    directory = source_for(config_uid, class_name)
+    if directory:
+        if method_name not in ('save', 'update_data'):
+            return _forbidden_response()
+        try:
+            return jsonify(directory_save(directory, node_id, request.get_json() or {}, getattr(g, 'api_user', None)))
+        except (PermissionError, LookupError, ValueError):
+            return _forbidden_response()
     runtime_parsed = _build_runtime_parsed_config(config)
     _ctx_tokens = _nodes_mod.set_runtime_context(config_uid, runtime_parsed, system_user=_runtime_system_user_payload_for_request())
 
@@ -5176,6 +5462,11 @@ def execute_node_method(config_uid, class_name, node_id, method_name):
                 
                 # Getting input data
                 request_data = request.get_json() or {}
+                if not _api_class_allows_extensions(runtime_parsed, class_name):
+                    if extension_metadata_changed(request_data, _node_payload):
+                        return _forbidden_response()
+                    if method_name == '_save' and request_data:
+                        extension_data(request_data).update(extension_metadata(_node_payload))
                 
                 # Determine the method type
                 custom_methods = ['_sum_transaction', '_sum_transaction_unique', '_remove_sum_transaction_unique',
@@ -5400,6 +5691,20 @@ def node_api(config_uid, class_name, node_id):
         return resp
 
 
+    from system_user_directory import source_for, get_node as directory_get, save_node as directory_save
+    directory = source_for(config_uid, class_name)
+    if directory:
+        actor = getattr(g, 'api_user', None)
+        if request.method == 'DELETE':
+            return _forbidden_response()
+        try:
+            record = directory_get(directory, node_id, actor) if request.method == 'GET' else directory_save(directory, node_id, request.get_json(), actor)
+            if record is None:
+                abort(404)
+            return jsonify(record)
+        except (PermissionError, LookupError, ValueError):
+            return _forbidden_response()
+
     internal_id = extract_internal_id(node_id)    
     
     try:
@@ -5430,6 +5735,9 @@ def node_api(config_uid, class_name, node_id):
                     if old_node and not user_can_access_node(request_user, config_uid, class_name, internal_id, old_node.to_dict().get('_data', {})):
                         return _forbidden_response()
                     data = request.get_json()
+                    if (not _api_class_allows_extensions(runtime_parsed, class_name)
+                            and extension_metadata_changed(data, old_node.get_data() if old_node else {})):
+                        return _forbidden_response()
                     node = node_class(internal_id , config_uid)
                     if data:
                         node.update_data(data)
@@ -5767,7 +6075,7 @@ def nodes_api_page_at_date(config_uid, class_name):
     except Exception:
         offset = 0
     try:
-        page_max = max(1, int(os.environ.get("NODA_API_PAGE_MAX") or 2000))
+        page_max = max(1, number_setting("NODA_API_PAGE_MAX"))
     except Exception:
         page_max = 2000
     try:
@@ -5909,6 +6217,26 @@ def nodes_api(config_uid, class_name):
         _nodes_mod.reset_runtime_context(_ctx_tokens)
         return resp
 
+    from system_user_directory import source_for, list_nodes, save_node as directory_save
+    directory = source_for(config_uid, class_name)
+    if directory:
+        actor = getattr(g, 'api_user', None)
+        if not user_can_access_class(actor, config_uid, class_name):
+            return _forbidden_response()
+        if request.method == 'GET':
+            return jsonify({record['_data']['_id']: record for record in list_nodes(directory, actor)})
+        data = request.get_json(silent=True) or {}
+        batch = data if isinstance(data, list) else [data]
+        if not batch or any(not isinstance(item, dict) or not item.get('_id') for item in batch):
+            return _forbidden_response()
+        try:
+            records = [directory_save(directory, item['_id'], item, actor, commit=False) for item in batch]
+            db.session.commit()
+            return jsonify(records if isinstance(data, list) else records[0])
+        except (PermissionError, LookupError, ValueError):
+            db.session.rollback()
+            return _forbidden_response()
+
     room_uid = request.args.get('room')
 
     post_data = None
@@ -5945,6 +6273,8 @@ def nodes_api(config_uid, class_name):
                 return _forbidden_response()
 
             objects_data = data if isinstance(data, list) else [data]
+            if not _api_extension_batch_allowed(runtime_parsed, class_name, node_class, config_uid, objects_data):
+                return _forbidden_response()
 
             for item_data in objects_data:
                 raw_id = item_data.get('_id')
@@ -5997,9 +6327,9 @@ def nodes_api(config_uid, class_name):
         if request.method == 'GET':
             total = node_class.count(config_uid) if hasattr(node_class, "count") else 0
             try:
-                legacy_max = max(1, int(os.environ.get("NODA_LEGACY_GET_ALL_MAX_ROWS") or 10000))
+                legacy_max = max(1, number_setting("NODA_LEGACY_GET_ALL_MAX_ROWS"))
             except Exception:
-                legacy_max = 10000
+                legacy_max = 2000
             if total > legacy_max:
                 return jsonify({
                     "ok": False,
@@ -6021,11 +6351,13 @@ def nodes_api(config_uid, class_name):
         # ---------------- POST ----------------
         if request.method == 'POST':
             data = post_data
+            if not _api_extension_batch_allowed(runtime_parsed, class_name, node_class, config_uid, data):
+                return _forbidden_response()
 
             # ----- array -----
             if isinstance(data, list):
                 try:
-                    async_threshold = max(100, int(os.environ.get("NODA_API_ASYNC_BULK_THRESHOLD") or 2000))
+                    async_threshold = max(100, number_setting("NODA_API_ASYNC_BULK_THRESHOLD"))
                 except Exception:
                     async_threshold = 2000
 
@@ -6317,7 +6649,7 @@ def nodes_api_page(config_uid, class_name):
     except Exception:
         offset = 0
     try:
-        page_max = max(1, int(os.environ.get("NODA_API_PAGE_MAX") or 2000))
+        page_max = max(1, number_setting("NODA_API_PAGE_MAX"))
     except Exception:
         page_max = 2000
     try:
@@ -6343,6 +6675,20 @@ def nodes_api_page(config_uid, class_name):
     q_lower = q.lower()
     index_name = (request.args.get("index_name") or "").strip()
     index_value = request.args.get("index_value")
+
+    if class_name == '_User':
+        from system_user_directory import source_for, list_nodes
+        source = source_for(config_uid, class_name)
+        if source:
+            items = list_nodes(source, request_user, q=q, index_name=index_name, index_value=index_value)
+            if cursor_key:
+                try:
+                    offset = max(0, int(cursor_key))
+                except ValueError:
+                    return jsonify({'error': 'Invalid cursor'}), 400
+            return jsonify({'total': len(items), 'offset': offset, 'limit': limit,
+                            'items': items[offset:offset+limit], 'has_more': offset+limit < len(items),
+                            'next_cursor': str(offset+limit) if offset+limit < len(items) else None})
 
     storage_key = f"{class_name}_{config_uid}"
     db_path = os.path.join("node_storage", f"{storage_key}.sqlite")
@@ -6546,9 +6892,9 @@ def nodes_api_page(config_uid, class_name):
         cur.execute(f"SELECT COUNT(1) FROM {table}")
         total_all = int(cur.fetchone()[0] or 0)
         try:
-            scan_max = max(100, int(os.environ.get("NODA_API_SEARCH_SCAN_MAX") or 50000))
+            scan_max = max(100, number_setting("NODA_API_SEARCH_SCAN_MAX"))
         except Exception:
-            scan_max = 50000
+            scan_max = 10000
 
         def match(item: dict) -> bool:
             data = (item or {}).get("_data") or {}
@@ -7049,7 +7395,7 @@ def nodes_api_query(config_uid, class_name):
             total = node_class.count(config_uid) if hasattr(node_class, "count") else 0
             try:
                 condition_max = max(
-                    1, int(os.environ.get("NODA_API_CONDITION_SCAN_MAX_ROWS") or 10000)
+                    1, number_setting("NODA_API_CONDITION_SCAN_MAX_ROWS")
                 )
             except Exception:
                 condition_max = 10000
@@ -7126,7 +7472,7 @@ def api_catalog():
     for cfg in configs.values():
         cfg_uid = cfg.uid
 
-        base_url = url_for('get_config', uid=cfg_uid, _external=True).replace('/api/config/', '/api/config/')
+        base_url = _api_external_url('get_config', uid=cfg_uid).replace('/api/config/', '/api/config/')
 
 
         classes = []

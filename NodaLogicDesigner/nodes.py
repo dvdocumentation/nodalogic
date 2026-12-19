@@ -607,6 +607,12 @@ def system_user_node():
     return SystemUserNode(current_system_user_data())
 
 
+def current_config_user_data():
+    """The current system user's application fields in the active configuration."""
+    from system_user_directory import current_user_fields
+    return current_user_fields(CURRENT_CONFIG_UID.get() or current_config_uid_from_handlers())
+
+
 def _audit_user_id() -> str:
     """Stable user identifier for node audit fields.
 
@@ -629,6 +635,7 @@ def _apply_node_audit(data, saved_state=None, created_at=None):
     """Add immutable creation and current modification audit metadata."""
     if not isinstance(data, dict):
         return data
+    data.pop('_exchange', None)
     old = saved_state if isinstance(saved_state, dict) else {}
     now = datetime.now(timezone.utc).isoformat()
     user_id = _audit_user_id()
@@ -1973,6 +1980,9 @@ class Node:
     @_data.setter
     @_measure_save
     def _data(self, value):
+        if getattr(self, '_staging_exchange', False):
+            self._data_cache = dict(value) if isinstance(value, dict) else value
+            return
         reactive_old = None
         reactive_new = None
         with self._lock:
@@ -2008,6 +2018,8 @@ class Node:
     
     @_measure_save
     def _save(self):
+        if getattr(self, '_staging_exchange', False):
+            return True
         reactive_old = None
         reactive_new = None
         saved = False
@@ -2393,8 +2405,16 @@ class Node:
                 data['_id'] = normalize_own_uid(self._config_uid, self.__class__.__name__, data.get('_id') or self._id)    
                 if '_class' not in data:
                     data['_class'] = self.__class__.__name__
+                self._add_exchange_metadata(data)
                 return data
             return {}
+
+    def _add_exchange_metadata(self, data):
+        provider = Node._exchange_metadata_provider
+        if provider is not None:
+            data.update(provider(self._config_uid, self.__class__.__name__, self._id))
+
+    _exchange_metadata_provider = None
     
     def get_view(self, default=""):
         """Return the class ``record_view`` for this node.
@@ -2564,6 +2584,9 @@ class Node:
 
     @_measure_save
     def set_data(self, key, value):
+        if getattr(self, '_staging_exchange', False):
+            self._data[key] = value
+            return
         reactive_old = None
         reactive_new = None
         with self._lock:
@@ -2655,7 +2678,10 @@ class Node:
             _notify_reactive_write(self, reactive_old, reactive_new)
 
     @_measure_save
-    def update_data(self, data_dict):
+    def update_data(self, data_dict, *, event_context=None):
+        if getattr(self, '_staging_exchange', False):
+            self._data.update(data_dict or {})
+            return
         reactive_old = None
         reactive_new = None
         with self._lock:
@@ -2668,7 +2694,7 @@ class Node:
                 base_state = self._data_cache if isinstance(self._data_cache, dict) else saved_state
                 new_state = dict(base_state)
                 protected_keys = {'_id', '_class'}
-                transient_keys = {'_user_modification'}
+                transient_keys = {'_user_modification', '_exchange'}
                 for key, value in (data_dict or {}).items():
                     if key not in protected_keys and key not in transient_keys:
                         new_state[key] = value
@@ -2679,7 +2705,11 @@ class Node:
                 self._data_cache = dict(new_state)
 
                 # run accept hook BEFORE persisting (only once per request)
-                run_on_accept_server_once(self, saved_state, dict(data_dict or {}))
+                event_input = dict(data_dict or {})
+                event_input.pop('_exchange', None)
+                if event_context:
+                    event_input.update(event_context)
+                run_on_accept_server_once(self, saved_state, event_input)
 
                 # persist what handler left in cache (it may have modified _data)
                 to_write = self._data_cache
@@ -2745,7 +2775,7 @@ class Node:
                     pass
 
                 # run post-save hook AFTER persisting (only once per request)
-                run_on_after_accept_server_once(self, saved_state, dict(data_dict or {}))
+                run_on_after_accept_server_once(self, saved_state, event_input)
                 reactive_old = saved_state
                 reactive_new = dict(node_data.get("_data") or {}) if isinstance(node_data.get("_data"), dict) else {}
         if reactive_old is not None:
@@ -2982,6 +3012,81 @@ class Node:
             raise
         finally:
             conn.close()
+
+    @classmethod
+    def _apply_exchange_record(cls, cfg, node_id, raw, data, persist, *, version, owner):
+        """Prepare through node hooks and commit through the exchange inbox transaction."""
+        lock = Node._instance_locks.setdefault(node_id, threading.RLock())
+        with lock:
+            previous = pickle.loads(raw) if raw is not None else {}
+            saved = dict(previous.get('_data') or {})
+            node = object.__new__(cls)
+            node._id, node._config_uid, node._schema_class_name = node_id, cfg, cls.__name__
+            node._lock = lock
+            node._storage = {node_id: copy.deepcopy(previous)} if previous else {}
+            node._data_cache = dict(saved)
+            record = None
+            accept = ACCEPT_GUARD.set(None)
+            after = AFTER_ACCEPT_GUARD.set(None)
+            try:
+                if data is not None:
+                    reserved = {'_exchange', '_version', '_exchange_owner', '_id', '_class', '_config_uid',
+                                '_skip_accept_handler', '_user_modification'}
+                    candidate = {key: copy.deepcopy(value) for key, value in data.items() if key not in reserved}
+                    uid = normalize_own_uid(cfg, cls.__name__, node_id)
+                    node._data_cache = dict(candidate, _id=uid, _class=cls.__name__)
+                    event_input = dict(copy.deepcopy(candidate), _exchange=True, _version=version, _exchange_owner=owner)
+                    node._staging_exchange = True
+                    try:
+                        run_on_accept_server_once(node, saved, event_input)
+                    finally:
+                        node._staging_exchange = False
+                    staged = node._data if isinstance(node._data, dict) else candidate
+                    data = {key: value for key, value in staged.items() if key not in reserved}
+                    data.update(_id=uid, _class=cls.__name__)
+                    now = datetime.now(timezone.utc).isoformat()
+                    data = _apply_node_audit(data, saved, previous.get('_created_at'))
+                    date_key = normalize_date_key(data.get('_date_key') or data.get('_date'))
+                    if date_key:
+                        data['_date_key'] = date_key
+                    record = dict(previous, _id=node_id, _class=cls.__name__, _config_uid=cfg, _data=data,
+                                  _created_at=previous.get('_created_at') or now, _updated_at=now)
+
+                persist(record)
+                node._storage = cls._bulk_ensure_storage(cfg)
+                node._data_cache = data if data is not None else None
+                new = data or {}
+                try:
+                    cls._invalidate_numeric_sort_indexes(cfg)
+                    cls._update_creation_order(cfg, node_id, saved, new)
+                    cls._update_defined_indexes(cfg, node_id, saved, new)
+                    cls._update_global_indexes(normalize_own_uid(cfg, cls.__name__, node_id), saved, new)
+                    old_date = normalize_date_key(saved.get('_date_key') or saved.get('_date'))
+                    new_date = normalize_date_key(new.get('_date_key') or new.get('_date'))
+                    if old_date or new_date:
+                        index = cls._get_date_index_storage(cfg)
+                        if old_date and old_date != new_date:
+                            index.pop(cls._date_index_key(old_date, node_id), None)
+                        if new_date:
+                            index[cls._date_index_key(new_date, node_id)] = 1
+                    if data is None:
+                        clear_rls_decision(cfg, cls.__name__, node_id)
+                    else:
+                        _call_bridge('update_node_rls_index_global', cfg, cls.__name__, node_id, new)
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).exception('Exchange index update failed for %s / %s / %s', cfg, cls.__name__, node_id)
+                if data is not None:
+                    run_on_after_accept_server_once(node, saved, event_input)
+            finally:
+                ACCEPT_GUARD.reset(accept)
+                AFTER_ACCEPT_GUARD.reset(after)
+        if data is not None:
+            _notify_reactive_write(node, saved, data)
+        elif previous:
+            mod = _reactive_module()
+            if mod is not None:
+                mod.notify_nodes_deleted(cfg, cls.__name__, [node_id])
 
     @classmethod
     def _bulk_replace_plain_index(cls, index_name, config_uid, buckets):
@@ -3422,8 +3527,9 @@ class Node:
                 saved_state = dict((old_record or {}).get("_data") or {})
                 new_state = dict(saved_state)
                 for key, value in user_data.items():
-                    if key not in {"_id", "_class", "_user_modification"}:
+                    if key not in {"_id", "_class", "_user_modification", "_exchange"}:
                         new_state[key] = value
+                user_data.pop('_exchange', None)
                 new_state["_id"] = normalize_own_uid(cfg_uid, cls.__name__, node_id)
                 new_state["_class"] = cls.__name__
 
@@ -4871,7 +4977,8 @@ class Node:
         if isinstance(idx_def, dict):
             raw = idx_def.get("scan_all_limit", idx_def.get("fallback_scan_limit", None))
         if raw is None:
-            raw = os.environ.get("NODE_SEMANTIC_SCAN_ALL_LIMIT") or 0
+            from server_settings import number_setting
+            raw = number_setting("NODE_SEMANTIC_SCAN_ALL_LIMIT")
         try:
             value = int(str(raw).strip())
         except Exception:
@@ -4893,7 +5000,8 @@ class Node:
                 idx_def.get("full_scan_max_items", idx_def.get("small_index_scan_limit", None)),
             )
         if raw is None:
-            raw = os.environ.get("NODE_SEMANTIC_EXACT_SCAN_MAX_ITEMS") or 5000
+            from server_settings import number_setting
+            raw = number_setting("NODE_SEMANTIC_EXACT_SCAN_MAX_ITEMS")
         try:
             value = int(str(raw).strip())
         except Exception:
@@ -7523,6 +7631,7 @@ class Node:
                 if '_data' in result:
                     result['_data']['_class'] = self.__class__.__name__
                     result['_data']['_id'] = normalize_own_uid(self._config_uid, self.__class__.__name__, result['_data'].get('_id') or self._id)
+                    self._add_exchange_metadata(result['_data'])
                 return result
             return {}
     

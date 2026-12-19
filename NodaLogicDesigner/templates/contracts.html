@@ -12,6 +12,9 @@
           <div class="text-muted small">{{ _('Manage public contract links, delivery settings and QR codes.') }}</div>
         </div>
         <div class="d-flex gap-2">
+          {% if can_administer_exchange %}
+          <a href="{{ url_for('server_exchange_page') }}" class="btn btn-outline-primary">{{ _('Server exchange') }}</a>
+          {% endif %}
           <a href="{{ url_for('dashboard') }}" class="btn btn-outline-secondary">
             <i class="bi bi-arrow-left"></i> {{ _('Back') }}
           </a>
@@ -123,14 +126,52 @@
         <i class="bi bi-info-circle"></i> {{ _('No contracts yet.') }}
       </div>
       {% endif %}
+      <div class="mt-5 d-flex justify-content-between align-items-center">
+        <h3>{{ _('Incoming contracts') }}</h3>
+        <button type="button" class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#subscriptionCreate">{{ _('Connect contract') }}</button>
+      </div>
+      <p class="text-muted">{{ _('Receive objects from another NodaLogic server. The same configuration and classes must exist here.') }}</p>
+      {% for sub in subscriptions %}
+      <div class="card mb-2"><div class="card-body">
+        <div class="d-flex justify-content-between flex-wrap gap-2">
+          <div><strong>{{ sub.name }}</strong> · {{ _('Every %(minutes)s min', minutes=(sub.interval_seconds // 60)) }} · {{ _('Enabled') if sub.enabled else _('Paused') }}
+          <div class="small text-muted text-break">{{ sub.download_url }}</div>
+          <div class="small">{{ _('Last successful download') }} (UTC): {{ sub.last_success or '—' }}</div>
+          {% if sub.last_error %}<div class="text-danger small">{{ sub.last_error }}</div>{% endif %}</div>
+          <div class="d-flex gap-2 align-items-start">
+            <form method="post" action="{{ url_for('contract_subscription_run', uid=sub.uid) }}"><button class="btn btn-sm btn-success">{{ _('Download now') }}</button></form>
+            <button type="button" class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#subscription{{ sub.id }}">{{ _('Edit') }}</button>
+            <form method="post" action="{{ url_for('contract_subscription_delete', uid=sub.uid) }}" onsubmit="return confirm({{ _('Delete subscription?') | tojson }});"><button class="btn btn-sm btn-outline-danger">{{ _('Delete') }}</button></form>
+          </div>
+        </div>
+      </div></div>
+      {% endfor %}
     </div>
   </div>
 </div>
 
+{% macro subscription_form(id, action, sub=none) %}
+<div class="modal fade" id="{{ id }}" tabindex="-1"><div class="modal-dialog"><div class="modal-content">
+<form method="post" action="{{ action }}"><div class="modal-header"><h5 class="modal-title">{{ _('Incoming contract') }}</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+<div class="modal-body">
+<label class="form-label">{{ _('Name') }}</label><input class="form-control mb-2" name="name" value="{{ sub.name if sub else '' }}" required>
+<label class="form-label">{{ _('Contract download URL') }}</label><input class="form-control mb-2" type="url" name="download_url" value="{{ sub.download_url if sub else '' }}" required>
+<label class="form-label">{{ _('Source account email') }}</label><input class="form-control mb-2" type="email" name="source_email" autocomplete="off">
+<label class="form-label">{{ _('Source account password') }}</label><input class="form-control mb-2" type="password" name="source_password" autocomplete="new-password">
+<div class="form-text mb-2">{{ _('The password is used once to obtain a token and is not saved. Alternatively, enter an API token below.') }}</div>
+<label class="form-label">{{ _('Source server API token') }}</label><input class="form-control mb-2" type="password" name="api_token" autocomplete="new-password" placeholder="{{ _('Leave blank to keep current token') if sub else '' }}">
+<label class="form-label">{{ _('Interval (minutes)') }}</label><input class="form-control mb-2" type="number" min="1" name="interval_minutes" value="{{ (sub.interval_seconds // 60) if sub else 10 }}" required>
+<label><input type="checkbox" name="enabled" {% if sub and sub.enabled %}checked{% endif %}> {{ _('Download on schedule') }}</label>
+</div><div class="modal-footer"><button class="btn btn-primary">{{ _('Save') }}</button></div></form>
+</div></div></div>
+{% endmacro %}
+{{ subscription_form('subscriptionCreate', url_for('contract_subscription_create')) }}
+{% for sub in subscriptions %}{{ subscription_form('subscription' ~ sub.id, url_for('contract_subscription_update', uid=sub.uid), sub) }}{% endfor %}
+
 {% macro contract_form(modal_id, form_action, submit_label, contract=None) %}
 <form method="POST" action="{{ form_action }}" id="{{ modal_id }}Form">
   <div class="modal fade" id="{{ modal_id }}" tabindex="-1" aria-hidden="true">
-    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+    <div class="modal-dialog modal-xl modal-dialog-scrollable">
       <div class="modal-content">
         <div class="modal-header">
           <h5 class="modal-title">{{ submit_label }}</h5>
@@ -162,8 +203,9 @@
                 <table class="table table-sm align-middle mb-0">
                   <thead class="table-light">
                     <tr>
-                      <th style="width: 48%;">{{ _('Configuration') }}</th>
-                      <th style="width: 42%;">{{ _('Class') }}</th>
+                      <th style="width:22%">{{ _('Configuration') }}</th>
+                      <th style="width:18%">{{ _('Class') }}</th>
+                      <th style="width:55%">{{ _('Conditions (all must match)') }}</th>
                       <th class="text-end" style="width: 10%;">{{ _('Actions') }}</th>
                     </tr>
                   </thead>
@@ -249,8 +291,21 @@
 
 {% block scripts %}
 {{ super() }}
+{% include '_registration_editor_assets.html' %}
 <script>
 const contractClassMap = {{ config_classes | tojson }};
+const contractFieldMap = {{ contract_fields | tojson }};
+const contractNodeOptionsUrl = {{ url_for('api_contract_value_options') | tojson }};
+const contractRegistrationUrl = {{ url_for('api_contract_registration_code') | tojson }};
+const contractLabels = {
+  field: {{ _('Select field') | tojson }}, configuration: {{ _('Configuration') | tojson }},
+  className: {{ _('Class') | tojson }}, choose: {{ _('Choose') | tojson }},
+  addNode: {{ _('Add node') | tojson }}, noNodes: {{ _('No nodes selected') | tojson }},
+  noResults: {{ _('No nodes found') | tojson }}, search: {{ _('Search...') | tojson }},
+  more: {{ _('Load more') | tojson }}, loadError: {{ _('Could not load nodes') | tojson }},
+  incomplete: {{ _('Select a field and enter a value for every condition.') | tojson }},
+  selectSource: {{ _('Select configuration and class') | tojson }}
+};
 const contractConfigs = {{ configs | map(attribute='uid') | list | tojson }};
 const contractConfigOptions = [
   {% for cfg in configs %}
@@ -317,6 +372,124 @@ function readRefsFromText(text) {
     .filter((ref) => ref && ref.config_uid && ref.class_name);
 }
 
+function contractNodeSource(refClass, defaultConfig) {
+  const value = String(refClass || '');
+  const parts = value.split('$');
+  return parts.length >= 2 ? {config: parts[0], className: parts[1]} : {config: defaultConfig || '', className: value};
+}
+
+function contractRuleValues(item) {
+  if (item.querySelector('.js-rule-type').value === 'node') return (item.nodeValues || []).slice();
+  const op = item.querySelector('.js-rule-op').value;
+  const raw = item.querySelector('.js-rule-values').value;
+  const values = ['=', '!='].includes(op) ? [raw.trim()] : raw.split(/[;,\n]/).map(x => x.trim());
+  return values.filter(Boolean);
+}
+
+function fillContractRuleFields(item, configUid, className, selected) {
+  const select = item.querySelector('.js-rule-field');
+  const fields = ((contractFieldMap[configUid] || {})[className] || []);
+  select.replaceChildren(new Option(contractLabels.field, ''));
+  fields.forEach(field => select.add(new Option(field.caption && field.caption !== field.name ? `${field.caption} (${field.name})` : field.name, field.name)));
+  if (selected && !fields.some(field => field.name === selected)) select.add(new Option(selected, selected));
+  select.value = selected || '';
+}
+
+function fillContractNodeClasses(item, selected) {
+  const configUid = item.querySelector('.js-node-config').value;
+  const select = item.querySelector('.js-node-class');
+  buildClassSelect(select, configUid, selected || '');
+}
+
+function renderContractNodes(item) {
+  const box = item.querySelector('.js-node-selected');
+  box.replaceChildren();
+  const values = item.nodeValues || [];
+  if (!values.length) {
+    const empty = document.createElement('span');
+    empty.className = 'text-muted small';
+    empty.textContent = contractLabels.noNodes;
+    box.appendChild(empty);
+  }
+  values.forEach(uid => {
+    const pill = document.createElement('span');
+    pill.className = 'badge rounded-pill text-bg-light border text-dark d-inline-flex align-items-center gap-2 me-1 mb-1';
+    const label = document.createElement('span');
+    label.textContent = item.nodeLabels[uid] || uid;
+    label.title = uid;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'btn-close';
+    remove.setAttribute('aria-label', 'Remove');
+    remove.addEventListener('click', () => {
+      item.nodeValues = item.nodeValues.filter(v => v !== uid);
+      renderContractNodes(item);
+      syncContractClassRows(item.closest('form'));
+    });
+    pill.append(label, remove);
+    box.appendChild(pill);
+  });
+  const single = ['=', '!='].includes(item.querySelector('.js-rule-op').value);
+  item.querySelector('.js-node-open').textContent = single ? contractLabels.choose : contractLabels.addNode;
+}
+
+async function resolveContractNodeLabels(item) {
+  const configUid = item.querySelector('.js-node-config').value;
+  const className = item.querySelector('.js-node-class').value;
+  const values = (item.nodeValues || []).filter(v => !item.nodeLabels[v]);
+  if (!configUid || !className || !values.length) return;
+  try {
+    const params = new URLSearchParams({config_uid: configUid, class_name: className, ids: values.join(',')});
+    const response = await fetch(`${contractNodeOptionsUrl}?${params}`, {credentials: 'same-origin'});
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const result = await response.json();
+    (result.items || []).forEach(node => { item.nodeLabels[node.uid || node.id] = node._view || node.text || node.uid || node.id; });
+    renderContractNodes(item);
+  } catch (error) { console.warn('Node label lookup failed', error); }
+}
+
+async function loadContractNodeOptions(item, append = false) {
+  const configUid = item.querySelector('.js-node-config').value;
+  const className = item.querySelector('.js-node-class').value;
+  const results = item.querySelector('.js-node-results');
+  const more = item.querySelector('.js-node-more');
+  if (!append) { item.nodeCursor = ''; results.replaceChildren(); }
+  if (!configUid || !className) { results.textContent = contractLabels.selectSource; more.hidden = true; return; }
+  const serial = item.nodeRequest = (item.nodeRequest || 0) + 1;
+  const params = new URLSearchParams({config_uid: configUid, class_name: className,
+    q: item.querySelector('.js-node-search').value, cursor: item.nodeCursor || ''});
+  more.hidden = true;
+  try {
+    const response = await fetch(`${contractNodeOptionsUrl}?${params}`, {credentials: 'same-origin'});
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const data = await response.json();
+    if (serial !== item.nodeRequest) return;
+    (data.items || []).forEach(node => {
+      const uid = String(node.uid || node.id || '');
+      if (!uid) return;
+      item.nodeLabels[uid] = node._view || node.text || uid;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'list-group-item list-group-item-action py-1';
+      button.textContent = item.nodeLabels[uid];
+      button.title = uid;
+      button.addEventListener('click', () => {
+        const single = ['=', '!='].includes(item.querySelector('.js-rule-op').value);
+        item.nodeValues = single ? [uid] : [...new Set([...(item.nodeValues || []), uid])];
+        renderContractNodes(item);
+        syncContractClassRows(item.closest('form'));
+        if (single) item.querySelector('.js-node-picker').hidden = true;
+      });
+      results.appendChild(button);
+    });
+    if (!results.childNodes.length && !data.has_more) results.textContent = contractLabels.noResults;
+    item.nodeCursor = data.next_cursor || '';
+    more.hidden = !data.has_more;
+  } catch (error) {
+    if (serial === item.nodeRequest) { results.textContent = contractLabels.loadError; more.hidden = true; }
+  }
+}
+
 function addContractClassRow(formEl, ref = {}) {
   const tbody = formEl.querySelector('.js-contract-class-rows');
   if (!tbody) return null;
@@ -325,33 +498,191 @@ function addContractClassRow(formEl, ref = {}) {
   tr.innerHTML = `
     <td><select class="form-select form-select-sm js-contract-row-config"></select></td>
     <td><select class="form-select form-select-sm js-contract-row-class"></select></td>
-    <td class="text-end"><button type="button" class="btn btn-sm btn-outline-danger js-contract-remove-class-row" title="{{ _('Remove') }}"><i class="bi bi-x-lg"></i></button></td>
-  `;
+    <td><div class="js-contract-registration">
+        <label class="d-block mb-2">Какие узлы выгружать
+          <select class="form-select form-select-sm js-contract-registration-mode">
+            <option value="all">Все узлы</option><option value="table">По таблице условий</option><option value="python">По обработчику Python</option>
+          </select>
+        </label>
+        <div class="js-contract-condition-editor"><div class="js-contract-rules"></div><button type="button" class="btn btn-sm btn-outline-secondary js-add-rule">{{ _('Add condition') }}</button></div>
+        <div class="js-contract-code-wrap mt-2" hidden>
+          <label class="w-100">Код обработчика регистрации<textarea class="form-control font-monospace js-contract-handler" rows="8" spellcheck="false" data-registration-code></textarea></label>
+          <button type="button" class="btn btn-sm btn-outline-secondary mt-2 js-contract-generate">Сформировать из условий</button>
+          <button type="button" class="btn btn-sm btn-outline-danger mt-2 js-contract-clear-handler">Удалить код</button>
+          <span class="text-danger small js-contract-code-error" role="alert" hidden></span>
+        </div>
+      </div></td>
+    <td class="text-end"><button type="button" class="btn btn-sm btn-outline-danger js-contract-remove-class-row" title="{{ _('Remove') }}"><i class="bi bi-x-lg"></i></button></td>`;
   const cfgSelect = tr.querySelector('.js-contract-row-config');
   const classSelect = tr.querySelector('.js-contract-row-class');
+  const rules = tr.querySelector('.js-contract-rules');
+  const mode = tr.querySelector('.js-contract-registration-mode');
+  const handler = tr.querySelector('.js-contract-handler');
+  const codeWrap = tr.querySelector('.js-contract-code-wrap');
+  mode.value = ref.registration_mode || (ref.rules?.length ? 'table' : 'all');
+  handler.value = ref.registration_handler || '';
   buildConfigSelect(cfgSelect, ref.config_uid || ref.source_config_uid || '');
   buildClassSelect(classSelect, cfgSelect.value || '', ref.class_name || ref.name || '');
+
+  function addRule(rule = {}) {
+    const item = document.createElement('div');
+    item.className = 'border rounded p-2 mb-2 js-contract-rule';
+    item.innerHTML = `<div class="d-flex gap-1 align-items-start"><select class="form-select form-select-sm js-rule-field"></select><button type="button" class="btn btn-sm btn-outline-danger js-remove-rule" title="{{ _('Remove') }}">×</button></div>
+      <div class="d-flex gap-1 mt-1"><select class="form-select form-select-sm js-rule-op"><option value="=">=</option><option value="!=">≠</option><option value="in">{{ _('in list') }}</option><option value="not_in">{{ _('not in list') }}</option></select>
+      <select class="form-select form-select-sm js-rule-type"><option value="string">{{ _('Text') }}</option><option value="number">{{ _('Number') }}</option><option value="boolean">{{ _('Boolean') }}</option><option value="date">{{ _('Date') }}</option><option value="node">Node</option></select></div>
+      <input class="form-control form-control-sm js-rule-values mt-1" placeholder="{{ _('Values separated by commas') }}">
+      <div class="js-node-controls mt-2" hidden>
+        <div class="d-flex gap-1 mb-2"><select class="form-select form-select-sm js-node-config"></select><select class="form-select form-select-sm js-node-class"></select></div>
+        <div class="js-node-selected mb-1"></div><button type="button" class="btn btn-sm btn-outline-primary js-node-open"></button>
+        <div class="js-node-picker border rounded p-2 mt-2" hidden><input type="search" class="form-control form-control-sm js-node-search">
+          <div class="list-group js-node-results mt-1" style="max-height:14rem;overflow:auto"></div><button type="button" class="btn btn-sm btn-outline-secondary js-node-more mt-1" hidden></button></div>
+      </div>`;
+    const field = item.querySelector('.js-rule-field');
+    const type = item.querySelector('.js-rule-type');
+    const op = item.querySelector('.js-rule-op');
+    const manual = item.querySelector('.js-rule-values');
+    const nodeConfig = item.querySelector('.js-node-config');
+    const nodeClass = item.querySelector('.js-node-class');
+    item.nodeValues = Array.isArray(rule.values) ? [...rule.values] : [];
+    item.nodeLabels = {};
+    fillContractRuleFields(item, cfgSelect.value, classSelect.value, rule.field || '');
+    op.value = rule.op || '=';
+    type.value = rule.value_type || 'string';
+    manual.value = (rule.values || []).join(', ');
+    const meta = ((contractFieldMap[cfgSelect.value] || {})[classSelect.value] || []).find(f => f.name === field.value) || {};
+    const inferred = contractNodeSource(meta.ref_class, cfgSelect.value);
+    const existingUid = item.nodeValues.find(v => String(v).split('$').length >= 3);
+    const existingSource = existingUid ? contractNodeSource(existingUid, cfgSelect.value) : {};
+    buildConfigSelect(nodeConfig, rule.ref_config_uid || existingSource.config || inferred.config);
+    fillContractNodeClasses(item, rule.ref_class_name || existingSource.className || inferred.className);
+    item.querySelector('.js-node-search').placeholder = contractLabels.search;
+    item.querySelector('.js-node-more').textContent = contractLabels.more;
+    function updateType() {
+      const isNode = type.value === 'node';
+      manual.hidden = isNode;
+      item.querySelector('.js-node-controls').hidden = !isNode;
+      item.querySelector('.js-node-picker').hidden = true;
+      if (isNode) { renderContractNodes(item); resolveContractNodeLabels(item); }
+    }
+    field.addEventListener('change', () => {
+      const selected = ((contractFieldMap[cfgSelect.value] || {})[classSelect.value] || []).find(f => f.name === field.value) || {};
+      type.value = ['node','number','boolean','date'].includes(selected.type) ? selected.type : 'string';
+      manual.value = '';
+      item.nodeValues = [];
+      const source = contractNodeSource(selected.ref_class, cfgSelect.value);
+      buildConfigSelect(nodeConfig, source.config);
+      fillContractNodeClasses(item, source.className);
+      updateType();
+      syncContractClassRows(formEl);
+    });
+    type.addEventListener('change', () => {
+      if (type.value === 'node') item.nodeValues = manual.value.split(/[;,\n]/).map(v => v.trim()).filter(Boolean);
+      else manual.value = (item.nodeValues || []).join(', ');
+      updateType();
+      syncContractClassRows(formEl);
+    });
+    op.addEventListener('change', () => {
+      if (['=', '!='].includes(op.value)) item.nodeValues = item.nodeValues.slice(0, 1);
+      renderContractNodes(item);
+      syncContractClassRows(formEl);
+    });
+    manual.addEventListener('input', () => syncContractClassRows(formEl));
+    nodeConfig.addEventListener('change', () => {
+      item.nodeValues = []; item.nodeLabels = {}; fillContractNodeClasses(item, '');
+      item.querySelector('.js-node-picker').hidden = true; renderContractNodes(item); syncContractClassRows(formEl);
+    });
+    nodeClass.addEventListener('change', () => {
+      item.nodeValues = []; item.nodeLabels = {}; item.querySelector('.js-node-picker').hidden = true;
+      renderContractNodes(item); syncContractClassRows(formEl);
+    });
+    item.querySelector('.js-node-open').addEventListener('click', () => {
+      const picker = item.querySelector('.js-node-picker');
+      picker.hidden = !picker.hidden;
+      if (!picker.hidden) { item.querySelector('.js-node-search').value = ''; loadContractNodeOptions(item); }
+    });
+    item.querySelector('.js-node-search').addEventListener('input', () => {
+      clearTimeout(item.nodeTimer);
+      item.nodeTimer = setTimeout(() => loadContractNodeOptions(item), 250);
+    });
+    item.querySelector('.js-node-more').addEventListener('click', () => loadContractNodeOptions(item, true));
+    item.querySelector('.js-remove-rule').addEventListener('click', () => { item.remove(); syncContractClassRows(formEl); });
+    rules.appendChild(item);
+    updateType();
+  }
+  (Array.isArray(ref.rules) ? ref.rules : []).forEach(addRule);
+  function showRegistration() {
+    tr.querySelector('.js-contract-condition-editor').hidden = mode.value === 'all';
+    codeWrap.hidden = mode.value !== 'python';
+  }
+  mode.addEventListener('change', () => { showRegistration(); syncContractClassRows(formEl); });
+  handler.addEventListener('input', () => syncContractClassRows(formEl));
+  tr.querySelector('.js-contract-clear-handler').addEventListener('click', () => {
+    handler.value = '';
+    mode.value = readContractRules(tr).length ? 'table' : 'all';
+    handler.dispatchEvent(new Event('input'));
+    showRegistration();
+  });
+  tr.querySelector('.js-contract-generate').addEventListener('click', async () => {
+    const error = tr.querySelector('.js-contract-code-error');
+    error.hidden = true;
+    try {
+      const response = await fetch(contractRegistrationUrl, {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({rules: readContractRules(tr)})});
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Не удалось сформировать обработчик.');
+      handler.value = result.handler;
+      handler.dispatchEvent(new Event('input'));
+    } catch (failure) {
+      error.textContent = failure.message;
+      error.hidden = false;
+    }
+  });
+  tr.querySelector('.js-add-rule').addEventListener('click', () => addRule());
+  function resetRegistration() {
+    rules.replaceChildren();
+    mode.value = 'all';
+    handler.value = '';
+    showRegistration();
+  }
   cfgSelect.addEventListener('change', () => {
     buildClassSelect(classSelect, cfgSelect.value || '', '');
+    resetRegistration();
     syncContractClassRows(formEl);
   });
-  classSelect.addEventListener('change', () => syncContractClassRows(formEl));
-  tr.querySelector('.js-contract-remove-class-row')?.addEventListener('click', () => {
-    tr.remove();
-    ensureContractClassRow(formEl);
-    syncContractClassRows(formEl);
+  classSelect.addEventListener('change', () => { resetRegistration(); syncContractClassRows(formEl); });
+  tr.querySelector('.js-contract-remove-class-row').addEventListener('click', () => {
+    tr.remove(); ensureContractClassRow(formEl); syncContractClassRows(formEl);
   });
   tbody.appendChild(tr);
+  window.attachRegistrationEditor?.(handler);
+  showRegistration();
   syncContractClassRows(formEl);
   return tr;
 }
 
+function readContractRules(row) {
+  return Array.from(row.querySelectorAll('.js-contract-rule')).map(item => ({
+      field: item.querySelector('.js-rule-field').value.trim(),
+      op: item.querySelector('.js-rule-op').value,
+      value_type: item.querySelector('.js-rule-type').value,
+      values: contractRuleValues(item),
+      ref_config_uid: item.querySelector('.js-node-config').value,
+      ref_class_name: item.querySelector('.js-node-class').value
+  }));
+}
+
 function getContractClassRefs(formEl) {
   const refs = [];
+  const perClass = formEl.querySelector('.js-contract-source-type').value === 'class';
   formEl.querySelectorAll('.js-contract-class-row').forEach((row) => {
     const config_uid = (row.querySelector('.js-contract-row-config')?.value || '').trim();
     const class_name = (row.querySelector('.js-contract-row-class')?.value || '').trim();
-    if (config_uid && class_name) refs.push({config_uid, class_name});
+    if (!config_uid || !class_name) return;
+    const mode = perClass ? row.querySelector('.js-contract-registration-mode').value : 'table';
+    const ref = {config_uid, class_name, rules: mode === 'all' ? [] : readContractRules(row)};
+    if (mode !== 'table') ref.registration_mode = mode;
+    if (mode === 'python') ref.registration_handler = row.querySelector('.js-contract-handler').value;
+    refs.push(ref);
   });
   return refs;
 }
@@ -365,9 +696,9 @@ function syncContractClassRows(formEl) {
     const key = `${ref.config_uid}$${ref.class_name}`;
     if (seen.has(key)) return;
     seen.add(key);
-    lines.push(key);
+    lines.push(ref);
   });
-  hidden.value = lines.join('\n');
+  hidden.value = JSON.stringify(lines);
 }
 
 function ensureContractClassRow(formEl) {
@@ -406,6 +737,7 @@ function syncContractFormVisibility(formEl) {
     el.disabled = !useIndex;
   });
   if (useClassRefs) ensureContractClassRow(formEl);
+  formEl.querySelectorAll('.js-contract-registration').forEach(el => { el.hidden = sourceType !== 'class'; });
   syncContractClassRows(formEl);
 }
 
@@ -418,7 +750,15 @@ function initContractForm(formEl) {
   if (sourceType) {
     sourceType.addEventListener('change', () => syncContractFormVisibility(formEl));
   }
-  formEl.addEventListener('submit', () => syncContractClassRows(formEl));
+  formEl.addEventListener('submit', (event) => {
+    if (formEl.querySelector('.js-contract-source-type').value === 'class' &&
+        getContractClassRefs(formEl).some(ref => ref.rules.some(rule => !rule.field || !rule.values.length))) {
+      event.preventDefault();
+      alert(contractLabels.incomplete);
+      return;
+    }
+    syncContractClassRows(formEl);
+  });
 }
 
 document.querySelectorAll('#contractCreateModalForm, #contractEditModalForm').forEach(initContractForm);

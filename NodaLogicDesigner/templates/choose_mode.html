@@ -38,13 +38,26 @@
       </a>
     {% endif %}
 
+    {% if show_server_administration %}
+      <a class="btn btn-lg btn-outline-secondary py-4" href="{{ url_for('server_administration') }}">
+        {{ 'Администрирование сервера' if get_locale() != 'en' else 'Server administration' }}
+      </a>
+    {% endif %}
+
+    {% if show_users %}
+      <a class="btn btn-lg btn-outline-secondary py-4" href="{{ url_for('users_manage') }}">{{ _('Users') }}</a>
+    {% endif %}
+    {% if trackers_available is defined and trackers_available and (current_user.can_designer or current_user.can_manage_servers) %}
+      <a class="btn btn-lg btn-outline-secondary py-4" href="{{ url_for('trackers.page') }}">{{ 'Trackers' if get_locale() == 'en' else 'Трекеры' }}</a>
+    {% endif %}
+
     {% if current_user.can_designer and solutions_available is defined and solutions_available %}
       <a class="btn btn-lg btn-outline-secondary py-4" href="{{ url_for('solutions_page') }}">
         N-Reactor (Solutions)
       </a>
     {% endif %}
 
-    {% if not current_user.can_designer and not current_user.can_client and not current_user.can_manage_users and not current_user.can_manage_rooms and not current_user.can_manage_servers %}
+    {% if not show_server_administration and not current_user.can_designer and not current_user.can_client and not current_user.can_manage_users and not current_user.can_manage_rooms and not current_user.can_manage_servers %}
       <div class="alert alert-warning text-start">
         {{_('        Your account does not have access to web interfaces. 
         If you need access to Client or Designer, ask your administrator for permission.')}}
